@@ -40,7 +40,17 @@ MAX_CONTEXT = 100000
 GUARD = "A51_PARTNER_CHILD"
 CACHE_VERSION = 9
 DEFAULT_COOLDOWN = 15 * 60
-DEFAULT_MODELS = {"claude": "claude-opus-5-5", "codex": "gpt-6.1-sol"}
+# Defaults follow each vendor's current recommendation instead of a pinned name:
+# Claude Code resolves a family alias to that family's latest model, and Codex's
+# account model list ranks OpenAI's go-to model first (priority 1).
+CLAUDE_DEFAULT_MODEL = "opus"
+CLAUDE_ALIASES = ("opus", "sonnet", "haiku", "fable")
+CLAUDE_MODEL = r"(?:opus|sonnet|haiku|fable|claude-[a-z0-9]+(?:[-.][a-z0-9]+)*)(?:\[1m\])?"
+CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+CODEX_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")  # Only when Codex's list is unavailable.
+DEFAULT_EFFORT = "high"
+MODEL_NAME = r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,199}"
+MAX_CATALOG_BYTES = 32 * 1024 * 1024
 # Observed ordinary Codex reviews: median ~205 s, p90 ~380 s; Claude p90 ~190 s.
 PEER_TIMEOUTS = {"claude": 240, "codex": 600}
 # msvcrt reports a held byte-range lock as EDEADLK/EACCES; flock as EAGAIN/EWOULDBLOCK.
@@ -301,22 +311,102 @@ def shared_cooldown(peer, failure=None):
             raise QuotaLimited(peer, existing["retry_at"], existing["reset_source"])
 
 
+def codex_home():
+    return Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+
+
 def configuration(project):
-    """Read only non-secret selection fields and names of MCP servers to disable."""
-    selected, servers = {}, set()
-    home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
-    paths = [home / "config.toml"]
+    """Return names of MCP servers to disable, after checking the provider. Model and
+    effort settings are not read: a pinned name would stop following new releases."""
+    provider, servers = "openai", set()
+    paths = [codex_home() / "config.toml"]
     paths += [p / ".codex/config.toml" for p in reversed([project, *project.parents])]
     for path in paths:
         if path.is_file():
             data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
             servers.update(data.get("mcp_servers", {}))
-            for key in ("model", "model_reasoning_effort", "model_provider"):
-                if key in data:
-                    selected[key] = data[key]
-    if selected.get("model_provider", "openai") != "openai":
+            provider = data.get("model_provider", provider)
+    if provider != "openai":
         raise Refused("The configured Codex provider needs an explicit adapter; sign-in was not changed")
-    return selected, servers
+    return servers
+
+
+def codex_catalog():
+    """Codex's own account model list (models_cache.json, refreshed by Codex). None when unavailable."""
+    path = codex_home() / "models_cache.json"
+    try:
+        if path.stat().st_size > MAX_CATALOG_BYTES:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    models = []
+    for item in data.get("models", []) if isinstance(data, dict) else []:
+        if not isinstance(item, dict) or not isinstance(item.get("slug"), str) or not re.fullmatch(MODEL_NAME, item["slug"]):
+            continue
+        levels = [level.get("effort") if isinstance(level, dict) else level
+                  for level in item.get("supported_reasoning_levels") or []]
+        priority = item.get("priority")
+        models.append(dict(
+            slug=item["slug"], display_name=str(item.get("display_name") or item["slug"]),
+            description=str(item.get("description") or ""), listed=item.get("visibility") == "list",
+            priority=priority if isinstance(priority, int) and not isinstance(priority, bool) else None,
+            efforts=[level for level in levels if isinstance(level, str)],
+            default_effort=item.get("default_reasoning_level")))
+    if not models:
+        return None
+    fetched = data.get("fetched_at")
+    return dict(path=str(path), fetched_at=fetched if isinstance(fetched, str) else None, models=models)
+
+
+def codex_recommended(catalog):
+    ranked = [m for m in (catalog or {}).get("models", []) if m["listed"] and m["priority"] is not None]
+    return min(ranked, key=lambda m: m["priority"]) if ranked else None
+
+
+def codex_listed(catalog):
+    return sorted((m for m in catalog["models"] if m["listed"]),
+                  key=lambda m: (m["priority"] is None, m["priority"] or 0, m["slug"]))
+
+
+def resolve_selection(peer, model=None, effort=None, catalog=None):
+    """Choose the peer model and effort. Explicit choices are checked, never substituted."""
+    entry = None
+    if peer == "claude":
+        model, source = (CLAUDE_DEFAULT_MODEL, "latest_alias") if model is None else (model, "explicit")
+        if not isinstance(model, str) or not re.fullmatch(CLAUDE_MODEL, model):
+            raise Refused("Use a Claude alias for the latest model of a family (" + ", ".join(CLAUDE_ALIASES)
+                          + ") or a full claude-... model ID")
+        efforts = CLAUDE_EFFORTS
+    else:
+        if model is None:
+            entry = codex_recommended(catalog)
+            model, source = (entry["slug"], "provider_recommended") if entry else (None, "codex_builtin_default")
+        else:
+            source = "explicit"
+            if not isinstance(model, str) or not re.fullmatch(MODEL_NAME, model):
+                raise Refused("Supply a valid native model name")
+            if catalog:
+                entry = next((m for m in catalog["models"] if m["slug"] == model), None)
+                if entry is None:
+                    listed = [m["slug"] for m in codex_listed(catalog)]
+                    close = [slug for slug in listed if slug.startswith(model) or model in slug]
+                    raise Refused(f"Codex does not list model {model!r} for this account. "
+                                  + ("Did you mean: " if close else "Choose one of: ") + ", ".join(close or listed))
+        efforts = tuple(entry["efforts"]) if entry and entry["efforts"] else CODEX_EFFORTS
+    if effort is None:
+        effort = DEFAULT_EFFORT if DEFAULT_EFFORT in efforts else (entry or {}).get("default_effort")
+    if not isinstance(effort, str) or effort not in efforts:
+        raise Refused(f"Reasoning effort {effort!r} is not supported for {model or 'this peer'}; "
+                      "choose one of: " + ", ".join(efforts))
+    return dict(peer=peer, model=model, model_source=source, reasoning_effort=effort,
+                native_fallback=peer == "claude")
+
+
+def peer_selection(peer, project, model=None, effort=None):
+    servers = configuration(project) if peer == "codex" else set()
+    catalog = codex_catalog() if peer == "codex" else None
+    return resolve_selection(peer, model, effort, catalog), servers
 
 
 def executable(peer):
@@ -346,21 +436,6 @@ def trusted_executable(peer, project):
     return str(binary)
 
 
-def peer_selection(peer, project, model=None, effort=None):
-    configured, servers = configuration(project) if peer == "codex" else ({}, set())
-    selected = dict(peer=peer, model=model if model is not None else configured.get("model", DEFAULT_MODELS[peer]),
-                    reasoning_effort=effort if effort is not None else configured.get("model_reasoning_effort", "high"),
-                    native_fallback=peer == "claude")
-    if not isinstance(selected["model"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,199}", selected["model"]):
-        raise Refused("Supply a valid native model name or alias")
-    efforts = {"low", "medium", "high", "xhigh", "max"}
-    if peer == "codex":
-        efforts.update({"minimal", "ultra"})
-    if not isinstance(selected["reasoning_effort"], str) or selected["reasoning_effort"] not in efforts:
-        raise Refused("Unsupported reasoning effort for this peer")
-    return selected, servers
-
-
 def command(peer, project, schema, selected=None, servers=None):
     if selected is None:
         selected, servers = peer_selection(peer, project)
@@ -379,7 +454,8 @@ def command(peer, project, schema, selected=None, servers=None):
     if os.name == "nt":
         args += ["-c", 'windows.sandbox="elevated"']
     for key, value in (("model", selected["model"]), ("model_reasoning_effort", selected["reasoning_effort"])):
-        args += ["-c", key + "=" + json.dumps(value)]
+        if value is not None:  # No model: Codex's own built-in default, when its model list was unavailable.
+            args += ["-c", key + "=" + json.dumps(value)]
     for feature in ("apps", "plugins", "multi_agent", "hooks"):
         args += ["-c", f"features.{feature}=false"]
     args += ["-c", 'web_search="disabled"']
@@ -817,6 +893,31 @@ def doctor(args, probe=diagnostic_probe):
     return result()
 
 
+def models(args, catalog_reader=None):
+    """Valid peer model choices and current defaults, from local data only; no model call."""
+    peers = (args.peer,) if getattr(args, "peer", None) else ("codex", "claude")
+    result = dict(model_calls=0, peers={})
+    for peer in peers:
+        if peer == "claude":
+            result["peers"]["claude"] = dict(
+                default=resolve_selection("claude"), aliases=list(CLAUDE_ALIASES), efforts=list(CLAUDE_EFFORTS),
+                note="Each alias tracks the latest model in its family; full claude-... model IDs are also accepted. "
+                     "Account access is confirmed only when the peer runs.")
+            continue
+        catalog = (catalog_reader or codex_catalog)()
+        entry = dict(default=resolve_selection("codex", catalog=catalog))
+        if catalog:
+            entry.update(source=catalog["path"], fetched_at=catalog["fetched_at"],
+                         models=[{k: m[k] for k in ("slug", "display_name", "description", "efforts")}
+                                 for m in codex_listed(catalog)],
+                         note="Codex refreshes this list for the signed-in account; the first model is OpenAI's go-to model.")
+        else:
+            entry.update(models=[], note="Codex's model list is unavailable; the peer uses Codex's built-in default "
+                                         "and explicit names are not checked before the call. Run Codex once to refresh it.")
+        result["peers"]["codex"] = entry
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-root", default=str(Path.home() / ".a51/work-partners/state"))
@@ -829,7 +930,7 @@ def main():
     review.add_argument("--request-file", required=True)
     review.add_argument("--task")
     review.add_argument("--retry", action="store_true")
-    review.add_argument("--model", help="Explicit peer model/alias override for this call")
+    review.add_argument("--model", help="Explicit peer model/alias override for this call; see the models command")
     review.add_argument("--effort", help="Explicit peer reasoning effort override for this call")
     review.add_argument("--timeout", type=int, default=None,
                         help="Seconds, 10-900; default 600 for a Codex peer and 240 for a Claude peer")
@@ -841,6 +942,8 @@ def main():
     diagnostic.add_argument("--peer", choices=["codex", "claude"],
                             help="Check only this peer, overriding --lead direction")
     diagnostic.add_argument("--timeout", type=int, default=10, help="Per metadata probe, 1-30 seconds")
+    choices = subs.add_parser("models", help="List valid peer models, efforts and current defaults without a model call")
+    choices.add_argument("--peer", choices=["codex", "claude"])
     args = parser.parse_args()
     if os.environ.get(GUARD):
         raise Refused("A peer cannot launch another partner; return a question to the lead")
@@ -850,6 +953,8 @@ def main():
         result = doctor(args)
     elif args.action == "status":
         result = status(args)
+    elif args.action == "models":
+        result = models(args)
     else:
         result = ask(args)
     print(json.dumps(result, ensure_ascii=False, indent=2))

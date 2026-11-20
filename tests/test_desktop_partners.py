@@ -31,6 +31,19 @@ installer = load("partner_install", ROOT / "scripts/install-desktop-partners.py"
 manual = load("partner_manual", ROOT / "tests/manual_desktop_partners.py")
 RESPONSE = dict(reply="Read the project records.", question_for_lead="Which concern should I examine next?",
                 evidence=["docs/project-summary.md:1"])
+REAL_CODEX_CATALOG = p.codex_catalog
+ALL_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"]
+
+
+def catalog_entry(slug, priority, listed=True, efforts=ALL_EFFORTS, default_effort="medium"):
+    return dict(slug=slug, display_name=slug.upper(), description="", listed=listed, priority=priority,
+                efforts=list(efforts), default_effort=default_effort)
+
+
+# The vendor ranks models; priority 1 is its go-to model, whatever its version.
+CATALOG = dict(path="fixture/models_cache.json", fetched_at="2026-11-19T00:00:00Z", models=[
+    catalog_entry("gpt-hidden", 0, listed=False), catalog_entry("gpt-9.2-sol", 1),
+    catalog_entry("gpt-9.2-astra", 2), catalog_entry("gpt-9-luna", 3, efforts=ALL_EFFORTS[:-1])])
 
 
 class Partners(unittest.TestCase):
@@ -55,6 +68,9 @@ class Partners(unittest.TestCase):
         self.fake_command = patch.object(p, "command", return_value=["fixture"])
         self.command_mock = self.fake_command.start()
         self.addCleanup(self.fake_command.stop)
+        catalog = patch.object(p, "codex_catalog", return_value=CATALOG)  # Never the real account list.
+        self.catalog_mock = catalog.start()
+        self.addCleanup(catalog.stop)
 
     def claude(self, *_args):
         return json.dumps(dict(type="result", subtype="success", is_error=False, structured_output={"consultation_json": json.dumps(RESPONSE)}, session_id="native-fixture"))
@@ -92,7 +108,7 @@ class Partners(unittest.TestCase):
         self.fake_command.stop()
         self.args.timeout = None
         with patch.object(p, "trusted_executable", side_effect=lambda peer, _: str(self.root / peer)), \
-                patch.object(p, "configuration", return_value=({}, {"blocked"})):
+                patch.object(p, "configuration", return_value={"blocked"}):
             for lead in ("codex", "claude"):
                 for peer, response in (("codex", self.codex), ("claude", self.claude)):
                     with self.subTest(lead=lead, peer=peer):
@@ -471,24 +487,95 @@ class Partners(unittest.TestCase):
                     self.assertFalse(p.ask(self.args, run=response)["cached"])
                     self.assertEqual(json.loads(path.read_text())["operations"][0], old)
 
-    def test_selection_defaults_config_precedence_and_explicit_overrides(self):
-        with patch.object(p, "configuration", return_value=({}, set())):
-            for peer, model in p.DEFAULT_MODELS.items():
+    def test_defaults_follow_vendor_recommendation_not_a_pinned_name(self):
+        with patch.object(p, "configuration", return_value=set()):
+            for peer, model, source in (("claude", "opus", "latest_alias"),
+                                        ("codex", "gpt-9.2-sol", "provider_recommended")):
                 selected, _ = p.peer_selection(peer, self.project)
-                self.assertEqual(selected["model"], model)
+                self.assertEqual((selected["model"], selected["model_source"]), (model, source))
                 self.assertEqual(selected["reasoning_effort"], "high")
                 self.assertEqual(selected["native_fallback"], peer == "claude")
-        with patch.object(p, "configuration", return_value=({"model": "configured-model"}, set())):
-            selected, _ = p.peer_selection("codex", self.project)
-            self.assertEqual(selected["model"], "configured-model")
-            self.assertEqual(selected["reasoning_effort"], "high")
-            selected, _ = p.peer_selection("codex", self.project, "explicit-model", "xhigh")
-            self.assertEqual((selected["model"], selected["reasoning_effort"]), ("explicit-model", "xhigh"))
+            # A newly released go-to model is picked up from the vendor's ranking alone.
+            newer = dict(CATALOG, models=[catalog_entry("gpt-9.3-sol", 1), *CATALOG["models"][1:]])
+            self.catalog_mock.return_value = newer
+            self.assertEqual(p.peer_selection("codex", self.project)[0]["model"], "gpt-9.3-sol")
+            # Effort falls back to the model's own default only when high is unsupported.
+            self.catalog_mock.return_value = dict(CATALOG, models=[catalog_entry("gpt-lite", 1, efforts=["low", "medium"])])
+            self.assertEqual(p.peer_selection("codex", self.project)[0]["reasoning_effort"], "medium")
+            for unavailable in (None, dict(CATALOG, models=[catalog_entry("gpt-hidden", 1, listed=False)])):
+                self.catalog_mock.return_value = unavailable
+                selected, _ = p.peer_selection("codex", self.project)
+                self.assertEqual((selected["model"], selected["model_source"]), (None, "codex_builtin_default"))
+            self.catalog_mock.return_value = None
+            selected, _ = p.peer_selection("codex", self.project, "unlisted-model", "minimal")
+            self.assertEqual((selected["model"], selected["model_source"]), ("unlisted-model", "explicit"))
+
+    def test_settings_files_do_not_pin_peer_model_or_effort(self):
+        home = self.root / "codex-home"
+        home.mkdir()
+        (home / "config.toml").write_text('model = "gpt-old-sol"\nmodel_reasoning_effort = "low"\n'
+                                          '[mcp_servers.extra]\ncommand = "x"\n', encoding="utf-8")
+        (self.project / ".codex").mkdir()
+        (self.project / ".codex/config.toml").write_text('model = "gpt-older"\n', encoding="utf-8")
+        with patch.dict(os.environ, {"CODEX_HOME": str(home)}):
+            selected, servers = p.peer_selection("codex", self.project)
+        self.assertEqual((selected["model"], selected["reasoning_effort"]), ("gpt-9.2-sol", "high"))
+        self.assertIn("extra", servers)  # Server names are still read; ancestors may add more.
+
+    def test_explicit_names_and_efforts_are_checked_against_vendor_choices(self):
+        selected = p.resolve_selection("codex", "gpt-9-luna", "xhigh", CATALOG)
+        self.assertEqual((selected["model"], selected["model_source"]), ("gpt-9-luna", "explicit"))
+        self.assertEqual(p.resolve_selection("codex", "gpt-hidden", None, CATALOG)["model"], "gpt-hidden")
+        with self.assertRaisesRegex(p.Refused, "Did you mean: gpt-9.2-sol, gpt-9.2-astra"):
+            p.resolve_selection("codex", "gpt-9.2", None, CATALOG)
+        with self.assertRaisesRegex(p.Refused, "Choose one of: gpt-9.2-sol, gpt-9.2-astra, gpt-9-luna$"):
+            p.resolve_selection("codex", "other", None, CATALOG)
+        with self.assertRaisesRegex(p.Refused, "'ultra' is not supported for gpt-9-luna"):
+            p.resolve_selection("codex", "gpt-9-luna", "ultra", CATALOG)
+        for name in ("opus", "sonnet", "haiku", "fable", "opus[1m]", "claude-opus-5-5", "claude-sonnet-4-5-20250929"):
+            self.assertEqual(p.resolve_selection("claude", name)["model"], name)
+        for name in ("opus-5.5", "gpt-9.2-sol", "Opus", "claude-"):
+            with self.subTest(name=name), self.assertRaisesRegex(p.Refused, "Claude alias"):
+                p.resolve_selection("claude", name)
+        with self.assertRaisesRegex(p.Refused, "not supported"):
+            p.resolve_selection("claude", "opus", "ultra")
+
+    def test_models_lists_choices_without_a_model_call(self):
+        result = p.models(argparse.Namespace(peer=None), catalog_reader=lambda: CATALOG)
+        self.assertEqual(result["model_calls"], 0)
+        codex, claude = result["peers"]["codex"], result["peers"]["claude"]
+        self.assertEqual(codex["default"]["model"], "gpt-9.2-sol")
+        self.assertEqual([m["slug"] for m in codex["models"]], ["gpt-9.2-sol", "gpt-9.2-astra", "gpt-9-luna"])
+        self.assertEqual(claude["default"]["model"], "opus")
+        self.assertIn("sonnet", claude["aliases"])
+        only = p.models(argparse.Namespace(peer="codex"), catalog_reader=lambda: None)
+        self.assertEqual(list(only["peers"]), ["codex"])
+        self.assertEqual((only["peers"]["codex"]["models"], only["peers"]["codex"]["default"]["model"]), ([], None))
+
+    def test_codex_catalog_reads_only_well_formed_entries(self):
+        home = self.root / "codex-home"
+        home.mkdir()
+        with patch.dict(os.environ, {"CODEX_HOME": str(home)}):
+            self.assertIsNone(REAL_CODEX_CATALOG())
+            (home / "models_cache.json").write_text("{not json", encoding="utf-8")
+            self.assertIsNone(REAL_CODEX_CATALOG())
+            (home / "models_cache.json").write_text(json.dumps({"fetched_at": "t", "models": [
+                {"slug": "gpt-a", "priority": 2, "visibility": "list",
+                 "supported_reasoning_levels": [{"effort": "high"}, {"effort": 3}]},
+                {"slug": "bad name", "priority": 1, "visibility": "list"},
+                {"slug": "gpt-b", "priority": True, "visibility": "hide"}, "junk"]}), encoding="utf-8")
+            catalog = REAL_CODEX_CATALOG()
+        self.assertEqual([m["slug"] for m in catalog["models"]], ["gpt-a", "gpt-b"])
+        self.assertEqual(catalog["models"][0]["efforts"], ["high"])
+        self.assertIsNone(catalog["models"][1]["priority"])
+        self.assertEqual(p.codex_recommended(catalog)["slug"], "gpt-a")
 
     def test_changed_model_or_effort_invalidates_cache_for_both_peers(self):
+        names = {"codex": ("opus", "sonnet"), "claude": ("gpt-9.2-sol", "gpt-9-luna")}
         for lead, run in (("codex", self.claude), ("claude", self.codex)):
+            model_a, model_b = names[lead]
             self.args.lead, self.args.task = lead, None
-            self.args.model, self.args.effort = "model-a", "high"
+            self.args.model, self.args.effort = model_a, "high"
             first = p.ask(self.args, run=run)
             self.args.task = first["task_id"]
             cached = p.ask(self.args, run=lambda *_: self.fail("Identical selection was not cached"))
@@ -497,7 +584,7 @@ class Partners(unittest.TestCase):
             second = p.ask(self.args, run=run)
             self.assertFalse(second["cached"])
             self.assertEqual(second["requested_selection"]["reasoning_effort"], "xhigh")
-            self.args.model = "model-b"
+            self.args.model = model_b
             third = p.ask(self.args, run=run)
             self.assertFalse(third["cached"])
             record = json.loads(Path(third["receipt"]).read_text())
@@ -505,26 +592,29 @@ class Partners(unittest.TestCase):
             self.assertEqual(len({op["key"] for op in record["operations"]}), 3)
             self.assertEqual(record["operations"][-1]["requested_selection"], third["requested_selection"])
             self.assertEqual(self.command_mock.call_args.args[3], third["requested_selection"])
-            self.args.model, self.args.effort = "model-a", "high"
+            self.args.model, self.args.effort = model_a, "high"
             returned = p.ask(self.args, run=run)
             self.assertFalse(returned["cached"])
             self.assertEqual(returned["requested_selection"], first["requested_selection"])
             self.assertTrue(p.ask(self.args, run=lambda *_: self.fail("Fourth completed result was not cached"))["cached"])
 
-    def test_changed_codex_config_is_resolved_before_cache_and_only_once(self):
+    def test_changed_codex_recommendation_is_resolved_before_cache_and_only_once(self):
         self.args.lead = "claude"
         self.fake_command.stop()
-        config = {"model": "gpt-6.1-sol", "model_reasoning_effort": "high"}
-        with patch.object(p, "executable", return_value="fixture"), patch.object(p, "configuration", return_value=(config, set())) as resolver:
+        expected = ["gpt-9.2-sol"]
+        with patch.object(p, "executable", return_value="fixture"), patch.object(p, "configuration", return_value=set()):
             def native(args, *_):
-                self.assertIn('model_reasoning_effort=' + json.dumps(config["model_reasoning_effort"]), args)
+                self.assertIn('model=' + json.dumps(expected[0]), args)
                 return self.codex()
             first = p.ask(self.args, run=native)
-            self.assertEqual(resolver.call_count, 1)
+            self.assertEqual(self.catalog_mock.call_count, 1)
             self.args.task = first["task_id"]
-            config["model_reasoning_effort"] = "xhigh"
-            self.assertFalse(p.ask(self.args, run=native)["cached"])
-            self.assertEqual(resolver.call_count, 2)
+            self.catalog_mock.return_value = dict(CATALOG, models=[catalog_entry("gpt-9.3-sol", 1)])
+            expected[0] = "gpt-9.3-sol"
+            second = p.ask(self.args, run=native)
+            self.assertFalse(second["cached"])
+            self.assertEqual(second["requested_selection"]["model"], "gpt-9.3-sol")
+            self.assertEqual(self.catalog_mock.call_count, 2)
 
     def test_changing_selection_cannot_bypass_latest_failure_or_reuse_older_success(self):
         first = p.ask(self.args, run=self.claude)
@@ -1077,13 +1167,13 @@ p.shared_cooldown('claude',p.QuotaLimited('claude',sys.argv[3],'native_timestamp
 
     def test_native_commands_restrict_peer_capabilities(self):
         self.fake_command.stop()
-        with patch.object(p.shutil, "which", return_value="native"), patch.object(p, "configuration", return_value=({}, {"unsafe"})):
+        with patch.object(p.shutil, "which", return_value="native"), patch.object(p, "configuration", return_value={"unsafe"}):
             claude = p.command("claude", self.project, self.root / "schema")
             self.assertIn("--restricted", claude)
             self.assertIn("--safe-mode", claude)
             self.assertIn("--strict-mcp-config", claude)
             self.assertEqual(json.loads(claude[claude.index("--settings") + 1]), {"switchModelsOnFlag": True})
-            self.assertEqual(claude[claude.index("--model") + 1], "claude-opus-5-5")
+            self.assertEqual(claude[claude.index("--model") + 1], "opus")
             self.assertEqual(claude[claude.index("--effort") + 1], "high")
             self.assertEqual(claude[claude.index("--permission-mode") + 1], "dontAsk")
             self.assertEqual(claude[claude.index("--tools") + 1], "Read,Glob,Grep")
@@ -1095,7 +1185,11 @@ p.shared_cooldown('claude',p.QuotaLimited('claude',sys.argv[3],'native_timestamp
             self.assertEqual(codex[codex.index("--sandbox") + 1], "read-only")
             self.assertIn('mcp_servers."unsafe"={command="python",enabled=false}', codex)
             self.assertIn("features.plugins=false", codex)
-            self.assertIn('model="gpt-6.1-sol"', codex)
+            self.assertIn('model="gpt-9.2-sol"', codex)
+            self.assertIn('model_reasoning_effort="high"', codex)
+            self.catalog_mock.return_value = None  # No list: Codex's own default, never a stale pinned name.
+            codex = p.command("codex", self.project, self.root / "schema")
+            self.assertFalse([arg for arg in codex if arg.startswith("model=")])
             self.assertIn('model_reasoning_effort="high"', codex)
 
     def doctor_fixture(self, lead="both", help_override=None, failure=None, peer=None):
@@ -1122,7 +1216,7 @@ p.shared_cooldown('claude',p.QuotaLimited('claude',sys.argv[3],'native_timestamp
             return "\n".join("  " + flag + " <value>" for flag in helps[peer].split())
         with patch.object(p.shutil, "which", side_effect=lambda name: str(self.root / name)), \
                 patch.object(p, "executable", side_effect=lambda name: str(self.root / name)), \
-                patch.object(p, "configuration", return_value=({}, set())):
+                patch.object(p, "configuration", return_value=set()):
             result = p.doctor(args, probe=probe)
         return result, calls
 

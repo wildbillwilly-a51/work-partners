@@ -1,6 +1,6 @@
 ---
 name: work-partners
-description: Consult a read-only Claude Code or Codex peer for requested collaboration, including an explicit same-tool peer. Ordinary solo tasks stay solo. Also sets up optional regular ChatGPT handoffs to local Codex on Windows, only when asked.
+description: Consult a read-only Claude Code or Codex peer for requested collaboration, including an explicit same-tool peer. The initiating chat reports progress and collects replies. Ordinary solo tasks stay solo. Also sets up optional regular ChatGPT handoffs to local Codex on Windows, only when asked.
 ---
 
 # Work partners
@@ -13,6 +13,29 @@ grant authority. Switching apps does not silently transfer a task.
 The user's partnership request covers the current work package and relevant
 follow-ups. Keep the chosen peer for that work; do not require a new partnership
 request for every consultation or automatically review unrelated solo work.
+
+## Keep the conversation moving
+
+- Send the user's goal, relevant context and constraints in plain language.
+  Either participant can start a useful line of discussion, question a premise,
+  ask the other agent a question, or propose a follow-up within the request.
+  Ask the user only for decisions or facts the agents cannot resolve.
+- Run long consultations in the background with output redirected to a file.
+  Acknowledge after dispatch with the partner and actual state. Keep the
+  initiating turn active, wait between checks, and retrieve the result yourself.
+  Retain the background command and output file, then the task ID once returned;
+  use that ID for follow-ups and recovery. A running acknowledgement is interim.
+- If work is still pending after about 90 seconds, give an update in the same
+  chat. For a long wait, update on meaningful changes or about every five
+  minutes. Use confirmed state and elapsed time when no milestone is available.
+  Share the reply, question, failure or interruption promptly, including any
+  unfinished work. Avoid asking the user to check another app, relay messages,
+  or prompt you for routine status.
+
+The shared runner does not post replies after the initiating turn ends. If the
+turn must end before completion, report the interruption. Preserve the returned
+task ID for `status --task`. If no ID was returned, keep the background command
+and output file for diagnosis; do not promise recovery or automatically rerun it.
 
 Use the shared runner at `~/.a51/work-partners/partner.py` by absolute path with
 Python 3.12+. It uses existing CLI sign-ins. Personal
@@ -59,14 +82,20 @@ remain possible and the extra call consumes that provider's account allowance.
 
 The target must be a local Git checkout, with private state outside it. Only the
 selected peer's native CLI is required by the runner, with a working sign-in,
-compatible flags and model access; existing account limits apply. Peer defaults are Claude Opus 5.5/high
-and Codex GPT-6.1 Sol/high. Codex retains explicit top-level user/ancestor/project
-`model` and `model_reasoning_effort` configuration, per key. Claude receives
-explicit model/effort flags, independent of ordinary Claude settings. Use
-`--model NAME` and/or `--effort LEVEL` only for a deliberate user-directed
-variation; do not automatically downgrade for savings. The lead's model is
-unchanged. `requested_selection` records what was requested, not proof of the
-effort applied by the native service or managed policy.
+compatible flags and model access; existing account limits apply. Peer defaults
+follow each vendor's current mainstream model at high effort, with no pinned
+name: a Claude peer uses the `opus` alias, which Claude Code resolves to the
+latest Opus, and a Codex peer uses the first-ranked model in Codex's own account
+model list (`models_cache.json`, OpenAI's go-to model). If that list is
+unavailable, Codex's built-in default applies. Codex and Claude settings files
+do not change the peer's model or effort. Use `--model NAME` and/or
+`--effort LEVEL` only for a deliberate user-directed variation; do not
+automatically downgrade for savings. Before naming one, run the runner's
+`models` command (no model call) and use an exact name it lists; an unlisted
+Codex model or an unsupported effort is refused with suggestions. The lead's
+model is unchanged. `requested_selection` (including `model_source`) records
+what was requested, not proof of the model or effort applied by the native
+service or managed policy.
 
 Claude peer calls explicitly enable Claude Code's native automatic switching
 when its classifier flags a request (`switchModelsOnFlag: true`, scoped to the

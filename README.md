@@ -104,9 +104,11 @@ or `ask --lead claude --peer claude` with the usual project/request arguments.
 Follow-ups retain the saved peer when `--peer` is omitted. Peer selection does
 not automatically change when a tool is missing or quota-limited.
 
-The default peers are Claude Opus 5.5/high and Codex GPT-6.1 Sol/high. Codex
-top-level model/effort configuration and intentional `--model` / `--effort`
-overrides are supported. Access depends on your account; no automatic capability
+Peer defaults follow each vendor's current mainstream model at high effort, so a
+new release is picked up without editing anything: the latest Opus (Claude
+Code's `opus` alias) and the first-ranked model in Codex's own account model
+list. `partner.py models` lists valid choices; intentional `--model` / `--effort`
+overrides are checked against them. Access depends on your account; no automatic capability
 downgrade is made. Native classifier fallback remains subject to native policy.
 
 Read-only access is not secret redaction. Peers can read untracked/ignored files

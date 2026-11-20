@@ -71,9 +71,13 @@ corrections verified only by the lead. Agreement alone is not validation.
 
 ## Models and boundaries
 
-Defaults are Claude Opus 5.5/high and Codex GPT-6.1 Sol/high. Codex top-level
-configuration overrides defaults per field. Explicit `--model` / `--effort`
-overrides allow deliberate variations; the lead's model is unchanged. Requests
+Defaults follow each vendor's current mainstream model at high effort: the
+latest Opus through Claude Code's `opus` alias, and the first-ranked model in
+Codex's own account model list (Codex's built-in default if that list is
+unavailable). Settings files do not pin the peer model. `partner.py models`
+lists valid choices without a model call. Explicit `--model` / `--effort`
+overrides allow deliberate variations and are checked before any call; the
+lead's model is unchanged. Requests
 record selection separately from native model usage. Neither requested effort
 nor model-usage IDs prove applied reasoning or the final answering model.
 
