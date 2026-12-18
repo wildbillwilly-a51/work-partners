@@ -112,8 +112,18 @@ overrides are checked against them. Access depends on your account; no automatic
 downgrade is made. Native classifier fallback remains subject to native policy.
 
 Read-only access is not secret redaction. Peers can read untracked/ignored files
-in the authorized project. Context and source read by the peer go through your
-native CLI account; choose approved projects and context. Runner receipts stay
+in the authorized project, and Codex's read-only sandbox blocks writes but does
+not confine reads to the project. Context and source read by the peer go through
+your native CLI account; choose approved projects and context. New tasks are
+partner tasks: the peer also receives your recent typed messages and dialog
+choices from the lead's chat, with the lead messages they answered (pasted
+blocks and attachments the app marks are left out; likely secrets are removed by
+pattern, which can miss some), may read a memory export folder you configure,
+and can search and fetch public web pages. A lead's withheld position reaches the
+peer only in the comparison call that follows its first view, and only when the
+lead supplies `--lead-position`. `--sealed` starts a task without chat messages,
+the memory folder or web access; files in the project checkout stay readable
+either way. Runner receipts stay
 under `~/.a51/work-partners/state/`; native CLIs can also keep local transcripts.
 Keep these, sign-ins and private state out of Git. Provider processing follows
 the provider's account terms. See [NOTICE](NOTICE) for usage rights and data flow.

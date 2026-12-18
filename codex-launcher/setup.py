@@ -20,7 +20,7 @@ from codex_desktop import AppTools, desktop_server, native_data
 from install import digest, install
 from runtime import (
     SetupError, TESTED_CLIENT_SHA256, credential, credential_record, exclusive, read_json,
-    request_stop, run, status, tunnel_readiness, validate, write_json,
+    redirected, request_stop, run, status, tunnel_readiness, validate, write_json,
 )
 from windows_setup import key_window, prompt_status, register_task, wait_for_exit, windows_tool
 
@@ -385,8 +385,11 @@ def main():
     try:
         if sys.platform != 'win32' or sys.version_info < (3, 12):
             raise SetupError('windows_and_python_312_required')
-        if home.resolve() != home:
+        if redirected(home):
             raise SetupError('launcher_home_redirected')
+        # No link lies on the path, so resolving only canonicalizes its spelling
+        # (8.3 short names, letter case) to match the stored project paths.
+        home = home.resolve()
         path = home / 'config.json'
         if args.action == '_key':
             key_window(path)

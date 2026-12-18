@@ -55,6 +55,10 @@ def main():
     project = partner.project_root(args.project) if args.project else None
     if project and output.is_relative_to(project):
         raise RuntimeError("Live-test evidence must be outside the reviewed project")
+    if project and not partner.snapshot(project)["cacheable"]:
+        # The redelivery check below needs a cached result, which untracked files prevent.
+        raise RuntimeError("The project has untracked files, so cached redelivery cannot be checked; "
+                           "commit, ignore or remove them, or omit --project to use a fixture")
     output.mkdir(parents=True, exist_ok=True)
     if project is None:
         project = create_fixture(output)
@@ -67,12 +71,18 @@ def main():
         encoding="utf-8")
     task = str(uuid.uuid4())
     python = Path(sys.executable).as_posix()
+    # Sealed: this checks the skill-to-runner transport, and a sealed task carries no owner words, so the
+    # harness's redelivery below sees the same context and must hit the cache rather than call the peer.
     command = " ".join(shlex.quote(x) for x in [python, "-B", runtime.as_posix(), "ask", "--lead", "claude",
-        "--peer", args.peer, "--project", project.as_posix(), "--request-file", request.as_posix(), "--task", task, "--timeout", "240"])
+        "--peer", args.peer, "--project", project.as_posix(), "--request-file", request.as_posix(), "--task", task,
+        "--sealed"])
+    # One small review of a fixture, well inside the 600 s guard. A hung peer would meet the lead's 600000 ms
+    # tool limit (which may end or background the command) or the 720 s wait below first; either way
+    # acceptance fails.
     prefix = " ".join(shlex.quote(x) for x in [python, "-B", runtime.as_posix()])
     prompt = ("You are the Claude desktop lead in an owner-authorized, read-only partnership acceptance test. "
               f"First Read the installed skill at {skill.as_posix()}. Then use Bash exactly once to run the "
-              "following shared-runner command, in the foreground with a 300000 ms tool timeout. This asks "
+              "following shared-runner command, in the foreground with a 600000 ms tool timeout. This asks "
               f"{args.peer}, your read-only partner, to review the actual project. Do not run any other shell command, "
               "edit anything, access hosts/network directly, or delegate any additional work. Report the "
               "partner's findings, question and task ID. A successful skill invocation requires actually running "
@@ -91,7 +101,7 @@ def main():
     process = subprocess.Popen(argv, cwd=project, env=env, stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
     try:
-        stdout, stderr = process.communicate(prompt.encode(), timeout=360)
+        stdout, stderr = process.communicate(prompt.encode(), timeout=720)
     except (subprocess.TimeoutExpired, KeyboardInterrupt):
         partner.stop(process)
         stdout, stderr = process.communicate()
@@ -124,7 +134,8 @@ def main():
         raise RuntimeError("No completed selected-peer receipt from the Claude lead")
     # Re-delivery must return the saved result, not create another native call.
     cached = subprocess.run([sys.executable, "-B", str(runtime), "ask", "--lead", "claude", "--project", str(project),
-        "--peer", args.peer, "--request-file", str(request), "--task", task], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        "--peer", args.peer, "--request-file", str(request), "--task", task, "--sealed"], capture_output=True, text=True,
+        encoding="utf-8", timeout=30)
     if cached.returncode or not json.loads(cached.stdout)["cached"]:
         raise RuntimeError("Completed-response re-delivery was not cached")
     after = partner.snapshot(project)

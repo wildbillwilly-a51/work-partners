@@ -75,7 +75,7 @@ authorized target instead. On POSIX, use the matching Python executable and
 For a Codex lead consulting Claude, invoke the installed runner with `--lead
 codex`, pointing to a small Git fixture and request outside it. Use the returned
 task ID for a focused follow-up. Check field types, evidence, an empty question
-when resolved, unchanged tracked bytes and cached delivery. Keep within four
+when resolved, unchanged tracked bytes and cached delivery. Keep within six
 calls. Add `--peer codex` for an explicitly requested Codex-to-Codex check.
 Native model usage alone does not prove the final answering model.
 

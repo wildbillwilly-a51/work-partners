@@ -144,11 +144,21 @@ def child_environment(config_path,secret,*,config=None):
     env.update(WORK_PARTNERS_TUNNEL_KEY=secret,WORK_PARTNERS_CONTEXT_CONFIG=str(Path(config_path).resolve()))
     return env
 
+def redirected(path):
+    """Whether a symbolic link or junction lies anywhere on the path.
+
+    Comparing resolve() with absolute() is not this test: resolve() also
+    rewrites spellings that are not redirects, such as 8.3 short names
+    (PROGRA~1) and letter case.
+    """
+    path = Path(path).absolute()
+    return any(p.is_symlink() or p.is_junction() for p in [path, *path.parents])
+
 @contextlib.contextmanager
 def exclusive(path, *, busy='already_running_or_installing'):
     path = Path(path)
     path.parent.mkdir(parents=True,exist_ok=True)
-    if path.resolve()!=path.absolute(): raise SetupError('lock_path_redirected')
+    if redirected(path): raise SetupError('lock_path_redirected')
     with path.open('a+b') as stream:
         stream.seek(0)
         try:

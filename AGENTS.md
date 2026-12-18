@@ -5,7 +5,7 @@ The common skill is skills/work-partners/SKILL.md. The installer and tests are
 under scripts/ and tests/. The lead owns edits; peers stay read-only.
 
 Preserve native safety profiles, strict consultation validation, account limits,
-shared cooldowns, explicit retry gates and the four-call task cap. Do not weaken
+shared cooldowns, explicit retry gates and the six-call task cap (raised only by the owner's own words). Do not weaken
 permissions or disguise requests to obtain a peer response.
 
 Run Python 3.12+ offline tests with:

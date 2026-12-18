@@ -12,9 +12,12 @@ Work partners is source-available, not open source. It is a pre-release.
 - It is provided "as is", without warranty of any kind. The author is not
   liable for any damage arising from its use.
 
-Consultations send the request, supplied discussion context, and source material
-read by the peer through your native Codex or Claude Code account. Provider
-processing follows that provider's account terms. Read-only tools may read
+Consultations send the request, supplied discussion context and source material
+read by the peer through your native Codex or Claude Code account. Unless a task
+is sealed, they also send your recent typed chat messages and question-dialog
+choices (with the lead messages they answer), the contents of any memory export
+folder you configure that the peer reads, and the peer's web searches and page
+fetches. Provider processing follows that provider's account terms. Read-only tools may read
 untracked or ignored project files; read-only access does not redact secrets.
 Choose approved projects and context. Runner receipts stay on your computer;
 native CLIs can also keep their own local session transcripts. Do not publish

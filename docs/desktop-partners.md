@@ -16,10 +16,18 @@ peer regardless of `--lead`. Shared cooldowns follow the actual peer in all pair
 
 ## Ask and discuss
 
-The installed skill documents the workflow. For implementation, complete plan
-review before editing; challenge the design and its highest-impact failure paths.
-For manual use, write a bounded request to a UTF-8 file outside the reviewed Git
-checkout, then run:
+The peer is a thinking and investigation partner, not only a reviewer of the
+lead's conclusions. Each new task starts with the partner's own first view: the
+runner gives it the owner's recent typed messages and question-dialog choices
+from the lead's chat, each with the lead message it answered, an
+optional memory export folder and read-only web search, and withholds the lead's
+own position (`--lead-position FILE`, saved before the first call) until an
+automatic comparison call. Consult before committing to a diagnosis or design,
+not only after. `--sealed` starts a blind task instead: project files and the
+request only, with no owner messages, memory, web or first-view step.
+
+The installed skill documents the workflow. For manual use, write a bounded
+request to a UTF-8 file outside the reviewed Git checkout, then run:
 
 ```powershell
 python -B "$env:USERPROFILE/.a51/work-partners/partner.py" ask --lead codex --project "C:/path/to/project" --request-file "C:/path/outside-project/question.txt"
@@ -29,10 +37,16 @@ From Claude Code use `--lead claude`. On POSIX use Python 3.12+ (often `python3`
 and `$HOME/.a51/work-partners/partner.py`. Run `--help` for all options.
 
 Supply the decision to resolve or goal to explore and relevant evidence. Quote
-owner criteria, constraints and rejected approaches, distinct from your proposals.
-Share your thinking when it helps, leaving room for the partner to form their own
-view. Either participant may propose ideas, question the framing or follow a useful
-thread. Check ideas against the owner's criteria and challenge unsupported assumptions.
+owner criteria, constraints and rejected approaches from earlier chats with their
+source. Keep your diagnosis, plan and earlier agents' conclusions out of the
+request; put your own position in `--lead-position` so the partner forms its view
+first. The result reports the partner's `first_view`, the comparison `reply`,
+`questions_for_owner` from both calls (relay them word for word),
+`owner_words_status` and `lead_position_withheld`; it certifies no
+independence, since only the partner can flag conclusions carried in the request.
+A repeated first request asks for a new first view that never sees earlier
+exchanges or the revealed position. Either participant may propose ideas, question the
+framing or follow a useful thread. Check ideas against the owner's criteria and challenge unsupported assumptions.
 Read the reply, question and evidence. Use the same `--task <id>` to develop useful
 new ideas, answer questions, introduce evidence or resolve disagreement. Saved
 completed exchanges accompany each fresh native session; this does not take over
@@ -57,7 +71,10 @@ distinguish a suspected risk from a demonstrated defect.
 Finish when the owner's purpose is served: ideas worth pursuing, a supported
 recommendation, explicit tradeoff or precise next test.
 Do not force consensus or fill a review-round quota. Each task permits at most
-four peer calls, and peers cannot launch nested partners. `status --task <id>`
+six peer calls (a first view and comparison use two), and peers cannot launch
+nested partners. Only the owner can allow more: the lead quotes a whole sentence
+or phrase of the owner's own message with `--owner-allows-more`, the runner finds
+it in the lead's chat, and the task may then use up to 20 calls. `status --task <id>`
 recovers private saved results. Large requests or accumulated discussion can hit
 the bounded context/time limits; keep questions focused.
 
@@ -97,9 +114,9 @@ these settings. No sign-in or global model-setting changes are made.
 
 Only explicit successful native completions are accepted. Claude's native schema
 carries one nonempty consultation_json string; strict local validation requires
-reply, question_for_lead and evidence, correct types and a nonblank reply.
-Optional information uses an empty question string or evidence array, never a
-missing field. Ordinary final prose and partial attempts are not salvaged.
+reply, question_for_lead, questions_for_owner and evidence, correct types and a
+nonblank reply. Optional information uses an empty question string or array,
+never a missing field. Ordinary final prose and partial attempts are not salvaged.
 Native schema retries validate the outer transport only; malformed inner content
 fails locally. Codex retains its native consultation schema.
 
@@ -111,8 +128,14 @@ not certify that every file was untouched or that a concurrent change was the
 peer's fault.
 
 Failed, interrupted or timed-out calls never retry automatically. Inspect the
-private receipt before an explicit `--retry`. The default `--timeout` is 600
-seconds for a Codex peer and 240 for a Claude peer (10–900 accepted). The child
+private receipt before an explicit `--retry`. `--timeout` is a hang guard: 600
+seconds for either peer by default, and it can only be lengthened (600–900
+accepted). A call it ends loses its answer and still counts toward the task
+limit, so ask for a brief answer in the request instead. Versions before
+December 2026 accepted 10–599 seconds; a script passing such a value is now
+refused before any call or state is created and must drop `--timeout` or raise
+it. A timed-out call names its task; rerun the same command with `--task`,
+`--retry` and a fresh `--acceptance-file` path to continue that task. The child
 writes its output files directly, so emitted output survives a runner that dies;
 `ask` and `status` mark an operation left `accepted` without a lock holder as
 `RunnerLost`. Expired Claude sign-ins report `AuthenticationFailure` and Codex
@@ -123,6 +146,17 @@ use a labeled 15-minute fallback. Expiry does not start a new call, and running
 calls are not cancelled when another task discovers a limit.
 
 ## Privacy
+
+In a partner task (the default for new tasks), the runner sends the peer's
+provider up to 40 of the owner's recent typed messages and question-dialog
+choices from the lead's chat with the lead messages they answered, the
+lead's request and position, files the peer reads (including the memory export
+folder, when configured) and the peer's web search queries. Pasted blocks and
+attachments are left out only when the app marks them as such, and likely
+secrets are removed by pattern matching, which can miss some. Use `--sealed` for
+a task that must not send chat messages, the memory folder or web queries; files
+inside the project checkout, including any memory files kept there, remain
+readable to a sealed peer.
 
 Requests, raw outputs, session IDs and tracked snapshots stay under
 `~/.a51/work-partners/state/`, outside the reviewed checkout. Native CLIs may keep

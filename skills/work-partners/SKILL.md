@@ -58,16 +58,72 @@ flags rather than weakening the peer command. See the source README for setup.
 ## Ask and follow up
 
 Resolve the actual project checkout, its instructions, the user's objective and
-existing changes. For implementation, complete plan review before editing.
-Ask the peer to challenge the design and its highest-impact failure paths,
-then make the authorized change as lead and request review of the resulting
-diff and validation. Give the peer a focused question or goal, relevant evidence
-and any directly necessary memory context; do not send secrets or private media.
-Write that request to a UTF-8 file outside the project. From PowerShell:
+existing changes. Consult a partner before committing to a diagnosis or a
+design, not only after: a partner that sees only the lead's plan or diff can
+check how the work was done, never whether it was the right work.
+
+Every new task starts with the partner's own first view:
+
+1. Write the request: the question or goal and the raw evidence (logs, data,
+   errors, file pointers, what changed and when). Leave out your diagnosis,
+   preferred fix, earlier agents' or partners' conclusions and "the owner
+   approved" claims; the request should let the partner reach its own conclusion.
+   The partner is told to flag and test any conclusion it finds there.
+2. Write your own position separately (diagnosis, plan, what you would do) and
+   pass it with `--lead-position FILE`. The runner saves it before the partner
+   answers, withholds it from the first call, then shows it in an automatic
+   comparison call. Omit it only when you have no position yet. It must come
+   with the first request: once a first view exists without one, a later
+   position is refused, since you wrote it after seeing the partner's answer.
+3. The runner itself supplies the owner's recent typed messages from your chat
+   log (verbatim; pasted blocks and attachments the app marks as such, and text
+   matching likely-secret patterns, removed), each with the end of your message
+   it answered so a reply such as "3. agreed" can be understood, the owner's
+   choices in question dialogs, the
+   project's memory export when configured, and read-only web search, so the
+   partner can check vendor status pages, documentation and incidents. Do not
+   paraphrase the owner instead of this; add owner context from earlier chats
+   as quoted excerpts with their source. Your messages the owner answered reach
+   the partner as your framing, so a diagnosis you already told the owner is not
+   withheld from the first view.
+
+Write both files as UTF-8 outside the project. From PowerShell:
 
 ```powershell
-python -B "$env:USERPROFILE/.a51/work-partners/partner.py" ask --lead codex --project "C:/path/to/project" --request-file "C:/path/outside-project/question.txt"
+$out = "C:/path/outside-project"
+python -B "$env:USERPROFILE/.a51/work-partners/partner.py" ask --lead codex --project "C:/path/to/project" --request-file "$out/question.txt" --lead-position "$out/position.txt" --acceptance-file "$out/accepted.json" 1> "$out/result.json" 2> "$out/runner.log"
 ```
+
+Start it as a background command (see Operating limits), read `task_id` from
+`accepted.json` once it appears, and read `result.json` when the command exits.
+
+The result has the comparison as `reply`, the partner's own first answer as
+`first_view` (finished at `first_view_finished`), `questions_for_owner` from both
+calls, `owner_words_status`, `memory_folder` and `lead_position_withheld`.
+Asking the same first request again after the cache expires or the checkout
+changes asks for a new first view, which never sees earlier exchanges or your
+revealed position. Report to the owner the partner's own view, where it
+differs from yours, and its questions. Put `questions_for_owner` to the owner
+word for word, batched with your recommendation next to each, unless the
+evidence already answers one; do not answer them yourself. Where the
+partner's view and yours differ on what the owner wants or would accept, ask the
+owner yourself even when `questions_for_owner` is empty. If
+`owner_words_status` says the owner's words were missing, say so and supply them
+as quoted excerpts in a follow-up when they matter. The runner reports only
+what it knows, not independence. Say partners reached a conclusion
+"independently" only when `lead_position_withheld` is true, your request carried
+no conclusion, and the partner's first view flagged no framing in it. Agreement
+after you supplied the framing is not independent confirmation.
+
+Later calls in the same task may be narrow: a plan review before editing, then
+review of the resulting diff and validation. They keep the owner's words and the
+partner's first view in context, and still ask what the change means for the
+owner, not only whether the code is correct.
+
+Use `--sealed` only for a new task that must stay blind, such as masked
+grading or judging: the peer then gets project files and the request only (no
+owner words, memory, web or first-view step), as before. A sealed task stays
+sealed; tasks created before partner mode keep their original behavior.
 
 From Claude Code use `--lead claude`; in Bash resolve the same runtime with
 `$HOME/.a51/work-partners/partner.py` with Python 3.12+ (often `python3`).
@@ -115,13 +171,31 @@ Read the returned `task_id`, `reply`, `question_for_lead` and evidence. Supply
 the same `--task TASK_ID` for follow-ups, including answers to the peer's
 questions. Full saved exchanges accompany subsequent calls; each native call
 is fresh, so it cannot take over an active desktop conversation. Native session
-IDs remain in the receipts for diagnosis. Up to four peer calls per task are
-allowed; stop when the question is resolved rather than filling the allowance.
+IDs remain in the receipts for diagnosis. Up to six peer calls per task are
+allowed (a first view and comparison use two); stop when the question is
+resolved rather than filling the allowance. Results report `calls_used` and
+`call_limit`.
+
+The owner can lift the limit in plain words. Then add `--owner-allows-more
+"<their words, quoted exactly>"` to the next call of that task, quoting a whole
+sentence or phrase (between punctuation) of one of their messages. The runner
+finds it in the owner's own messages in this chat (never from `--owner-log`) and
+allows up to 20 calls for the task. Words given in advance must lift the limit or
+allow more calls ("I'm suspending the limit", "more calls are fine"); a bare
+"keep going" counts only when the owner sends it after this task stopped at its
+limit. It refuses a general "Yes" or "fix them", words that negate or restrict
+the request ("stay within six calls"), a question ("Do you need more calls?"),
+and a request the owner's next phrase takes back. A refusal means the words did not qualify, so
+tell the owner rather than rewording. The runner checks wording, not full meaning: quote only
+words that lift the limit. The same quote serves other tasks in this chat that
+the owner's words cover. Never pass it on your own
+judgment or for the owner's general approval of the work. At 20 calls, report
+to the owner; continue in a new task only if they say so.
 
 Start with the decision to resolve or goal to explore and relevant evidence.
-Quote the relevant owner success criteria, constraints and rejected approaches;
-distinguish them from your proposals. Share your thinking when it helps, leaving
-room for the partner to form their own view. Either participant may propose ideas,
+Quote relevant owner success criteria, constraints and rejected approaches from
+earlier chats or documents with their source; keep your own proposals in the
+lead position, not the request. Either participant may propose ideas,
 question the framing or follow a useful thread. Check ideas and recommendations
 against the owner's criteria and challenge unsupported assumptions.
 When related defects recur across fixes, reassess the shared state,
@@ -142,18 +216,22 @@ reviewed checkout; for material outside it, include the actual needed excerpts.
 An outside path alone does not supply evidence. Claude's file-reading tools cannot
 run Git or tests. Use this compact checklist:
 
-- Decision, question or goal, and quoted owner criteria, constraints and rejected approaches.
+- Decision, question or goal, and quoted owner criteria, constraints and rejected
+  approaches with their source (the runner adds the owner's recent messages itself).
+- No lead diagnosis or plan in the request; that goes in `--lead-position`.
 - Checkout paths/lines and base/head identifiers; relevant diff hunks and source
   snippets for a change review.
 - Outside excerpts: source, capture time or version/commit, and the actual content.
 - Test/log evidence: command, result and relevant output; distinguish lead-reported
   observations from evidence the peer can independently inspect.
-- Material missing, stale or inaccessible evidence, and your thinking if helpful.
+- Material missing, stale or inaccessible evidence. Your own thinking goes in
+  `--lead-position`, or in a later follow-up after the first view.
 
 Fit the packet within the request/context limits; select relevant excerpts and
 state omissions rather than silently truncating. If another Git checkout is the
 whole review target, start a separately scoped consultation there. A bound task
-cannot move checkout, and a new task must not evade the call cap. Full attachments
+cannot move checkout, and a new task must not evade the call cap; only the
+owner can lift it (see above). Full attachments
 and additional read roots remain unsupported; the lead captures external evidence.
 
 ## Delivery and recovery
@@ -163,7 +241,7 @@ tracked bytes reuse current-policy completed receipts only when the checkout has
 no untracked files and the same requested model, effort, and native fallback
 selection. Changed settings require fresh inference. Untracked contents are not bulk-read; their presence disables
 cache reuse, and `cache_eligible` reports this on fresh results. Old cache entries
-are invalidated by cache policy 9; their receipts stay readable. Failed reviews
+are invalidated by cache policy 12; their receipts stay readable. Failed reviews
 still require explicit retry across model changes and policy upgrades. Ignored and untracked bytes are
 not certified by the before/after checks. A changed checkout creates a new
 operation and old reviews are identified as older evidence.
@@ -181,8 +259,8 @@ ownership, not child liveness. Expired Claude sign-ins are
 `AuthenticationFailure` and Codex model-capacity errors are `ModelUnavailable`;
 sign in or wait yourself, then explicitly `--retry`. Neither sets a cooldown.
 The runner supplies the required response contract in the prompt: nonempty
-`reply`, `question_for_lead` (empty string if none),
-and `evidence` (empty array if none). Claude's native schema carries one
+`reply`, `question_for_lead` (empty string if none), `questions_for_owner`
+(empty array if none) and `evidence` (empty array if none). Claude's native schema carries one
 nonempty `consultation_json` string encoding this entire object; Codex uses its
 native consultation schema. Only successful native completions are accepted.
 Local validation requires every consultation field and rejects extras, wrong
@@ -206,14 +284,49 @@ running when another task discovers a limit may finish normally.
 - Request file: nonempty UTF-8, at most 20,000 characters. The assembled prompt
   with saved exchanges is capped at 100,000; past that, summarize deliberately in
   a new task. Point the peer at files in the checkout instead of pasting them.
-- `--timeout`: 10–900 seconds; default 600 for a Codex peer and 240 for a Claude
-  peer, recorded as `timeout_seconds`. A timeout keeps the logs, but the work
-  cannot be continued, so narrow broad reviews instead of relying on the maximum.
-  Long calls may run in the background with output redirected to a file.
+- `--timeout`: a hang guard, not a length budget. The default is 600 seconds for
+  either peer, recorded as `timeout_seconds`; it can only be lengthened, up to
+  900, and the runner refuses shorter values. A partner reads memory and
+  searches the web before answering, so even a brief answer can take several
+  minutes. A call the guard ends loses its answer and still counts toward the
+  task limit; its error names the task, so rerun the same command with
+  `--task TASK_ID --retry` and a fresh `--acceptance-file` path. To get a short
+  answer, say so in the request. A first view with a
+  lead position is followed by a comparison call, so one command can take two
+  guards' worth of time (up to 1,200 seconds at the default, 1,800 at the
+  maximum, plus startup). Run every `ask` in the background with
+  `--acceptance-file` and output redirected to a file, and give the wait at
+  least that long: a shell tool's own limit can end or detach the runner first.
+  In Claude Code, use Bash's background mode, since a foreground command is
+  limited to 600 seconds; unattended `claude -p` runs may also limit background
+  commands. In Codex, a command session that yields keeps running and can be
+  polled; a tool that only returns on completion needs an outer timeout longer
+  than the wait. Scripts that passed shorter values (10–599 seconds were
+  accepted before December 2026) must drop `--timeout` or raise it.
+- For background `ask`, pass `--acceptance-file PATH` with a fresh path outside
+  the reviewed checkout and runner state. Read `task_id` from that JSON as soon
+  as the file appears, then use `status --task TASK_ID` with the same
+  `--state-root` if customized. The file records acceptance before peer launch.
+  Watch the command's exit and final stdout for the result. A cached result or
+  an error before acceptance can exit without creating the file.
 - Read boundaries: in observed use the Claude peer's file tools reach only the
-  `--project` checkout (not other repositories, temporary folders or worktrees
-  elsewhere). Codex's read-only sandbox blocks writes but does not confine reads,
-  so it is not a privacy boundary. Supply needed outside material in the request.
+  `--project` checkout plus, in partner mode, the configured memory export folder
+  of the main checkout. Codex's read-only sandbox blocks writes but does not
+  confine reads, so it is not a privacy boundary. Supply other needed outside
+  material in the request. Partner mode adds read-only web search and fetch;
+  the owner's typed messages and dialog choices, the lead messages they
+  answered, and web queries reach the partner's vendor.
+- Memory export: set `memory_folder` (a folder name at the main checkout's root,
+  holding README.md and searchable files) in `~/.a51/work-partners/settings.json`,
+  or `WORK_PARTNERS_MEMORY_FOLDER`. Without it, partners get no memory access.
+  A checkout uses its own folder; a linked worktree uses the main checkout's
+  first, as `git worktree list` reports it. A folder that is a symbolic link or
+  junction is ignored, since the peer could read its target. If a repository
+  keeps its Git directory separately in a folder named `.git`, Git reports that
+  folder's parent as the main checkout, so for its linked worktrees leave the
+  memory setting unset or use `--sealed`.
+- Cached partner-mode results are reused for at most an hour and only while the
+  owner's words are unchanged, since web content can change without the checkout.
 - Checkout stability: if editing must continue during a review, create a
   detached worktree at the reviewed state and start the task there; a task cannot
   move to another project path.
@@ -224,7 +337,8 @@ running when another task discovers a limit may finish normally.
 
 The runner admits read-only peers only. It disables peer hooks, plugins and
 external MCP/app tools; Claude gets file-reading tools and Codex gets its
-read-only sandbox. Nested partner launches are refused. If a capability is
+read-only sandbox, plus read-only web search and fetch in partner mode. Peers
+never edit. Nested partner launches are refused. If a capability is
 unavailable, report it rather than weakening permissions or changing sign-ins.
 The runner records Git status and tracked-file hashes before/after; a changed
 checkout makes the result require inspection, without blaming the peer for

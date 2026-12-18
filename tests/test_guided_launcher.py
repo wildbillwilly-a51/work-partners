@@ -1,8 +1,11 @@
 """Offline regression checks for Windows launcher setup."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+import ctypes
 import hashlib
+import io
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -24,11 +27,20 @@ import windows_setup
 from runtime import SetupError, credential, read_json, write_json
 
 
+def short_name(path):
+    buffer = ctypes.create_unicode_buffer(32768)
+    if not ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, len(buffer)):
+        return None
+    return None if Path(buffer.value) == path else Path(buffer.value)
+
+
 class GuidedLauncherTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.home = Path(temp.name)
+        # Configured homes and project paths are canonical (setup refuses others);
+        # the temporary directory may use an 8.3 short name such as PROGRA~1.
+        self.home = Path(temp.name).resolve()
         self.state = self.home / 'state'
         self.state.mkdir()
         self.project = self.home / 'example-project'
@@ -176,6 +188,35 @@ class GuidedLauncherTests(unittest.TestCase):
             items[1]['text'] = test['token']
             self.assertTrue(setup.verify_test(self.home, link_id)['verified'])
         self.assertEqual(read_json(self.state / 'setup-proof.json')['credential_revision'], 'key')
+
+    def test_launcher_home_accepts_short_names_and_refuses_junctions(self):
+        home = self.home / 'Long Launcher Home'
+        home.mkdir()
+        short = short_name(home)
+        if not short:
+            self.skipTest('8.3 short names are disabled on this volume')
+        seen = []
+
+        def launch(argument):
+            with (patch.object(setup, 'setup_status', side_effect=lambda h: seen.append(h) or {}),
+                  patch.object(sys, 'argv', ['setup.py', '--home', str(argument), 'status']),
+                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+                return setup.main(), errors.getvalue()
+
+        self.assertEqual(launch(short), (0, ''))
+        self.assertEqual(seen, [home])  # Canonical, like the stored project paths.
+        other = self.home / 'other'
+        other.mkdir()
+        link = self.home / 'linked'
+        subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(other)], capture_output=True, check=True)
+        try:
+            for redirected in (link, link / 'nested'):
+                code, errors = launch(redirected)
+                self.assertEqual(code, 1)
+                self.assertIn('launcher_home_redirected', errors)
+            self.assertEqual(seen, [home])
+        finally:
+            link.rmdir()  # Remove the junction itself; never walk its target.
 
 
 if __name__ == '__main__':
