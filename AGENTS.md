@@ -2,7 +2,8 @@
 
 Read README.md, NOTICE and the directly relevant source before changing files.
 The common skill is skills/work-partners/SKILL.md. The installer and tests are
-under scripts/ and tests/. The lead owns edits; peers stay read-only.
+under scripts/ and tests/. Consultation peers stay read-only. A user can
+assign edits to a local worker using the optional delegation tools.
 
 Preserve native safety profiles, strict consultation validation, account limits,
 shared cooldowns, explicit retry gates and the six-call task cap (raised only by the owner's own words). Do not weaken

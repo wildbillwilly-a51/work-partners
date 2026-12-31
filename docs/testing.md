@@ -2,6 +2,10 @@
 
 ## Offline checks
 
+For the optional local tools, install the locked dependencies using the
+[local setup instructions](../delegation/README.md). In `delegation`, run
+`node --test test/local-partners.test.mjs`. Workers and API replies are simulated.
+
 From this checkout, with Python 3.12+ and Git:
 
 ```powershell
@@ -42,7 +46,8 @@ python -B scripts/install-desktop-partners.py --home <temporary-directory>
 
 An explicit temporary home isolates installation from the real user and ignores
 agent-root environment variables unless explicit root options are also supplied.
-Keep it outside this checkout. Check the four installed files and ownership
+Keep it outside this checkout. Check both apps' Stop hook settings (unless
+you passed `--no-hooks`), the four installed files and ownership
 manifest. Modified installed files must be preserved on refusal. Never copy
 private state into the repository.
 

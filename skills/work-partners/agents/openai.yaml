@@ -1,4 +1,4 @@
 interface:
   display_name: "Work partners"
-  short_description: "Explore ideas or review work with Claude or Codex"
-  default_prompt: "Use $work-partners to work through this task with a read-only partner and report progress and replies here."
+  short_description: "Discuss ideas or delegate work to Codex or Claude Code"
+  default_prompt: "Use $work-partners to bring my chosen partner into this conversation and report back here."

@@ -41,7 +41,8 @@ owner criteria, constraints and rejected approaches from earlier chats with thei
 source. Keep your diagnosis, plan and earlier agents' conclusions out of the
 request; put your own position in `--lead-position` so the partner forms its view
 first. The result reports the partner's `first_view`, the comparison `reply`,
-`questions_for_owner` from both calls (relay them word for word),
+`questions_for_owner` from both calls (relay them word for word; a later call
+lists any not yet put to the owner as `questions_not_put_to_owner`),
 `owner_words_status` and `lead_position_withheld`; it certifies no
 independence, since only the partner can flag conclusions carried in the request.
 A repeated first request asks for a new first view that never sees earlier
@@ -75,7 +76,9 @@ six peer calls (a first view and comparison use two), and peers cannot launch
 nested partners. Only the owner can allow more: the lead quotes a whole sentence
 or phrase of the owner's own message with `--owner-allows-more`, the runner finds
 it in the lead's chat, and the task may then use up to 20 calls. `status --task <id>`
-recovers private saved results. Large requests or accumulated discussion can hit
+recovers private saved results. Calls turned away for a usage limit or a model at
+capacity do not count toward the limit, even when they end as a timeout (20 in a
+row stop the task); every other failure counts. Large requests or accumulated discussion can hit
 the bounded context/time limits; keep questions focused.
 
 For change reviews, supply relevant diff hunks, base/head identifiers, necessary
@@ -130,8 +133,8 @@ peer's fault.
 Failed, interrupted or timed-out calls never retry automatically. Inspect the
 private receipt before an explicit `--retry`. `--timeout` is a hang guard: 600
 seconds for either peer by default, and it can only be lengthened (600–900
-accepted). A call it ends loses its answer and still counts toward the task
-limit, so ask for a brief answer in the request instead. Versions before
+accepted). A call it ends loses its answer, so ask for a brief answer
+in the request instead. Versions before
 December 2026 accepted 10–599 seconds; a script passing such a value is now
 refused before any call or state is created and must drop `--timeout` or raise
 it. A timed-out call names its task; rerun the same command with `--task`,
@@ -139,10 +142,13 @@ it. A timed-out call names its task; rerun the same command with `--task`,
 writes its output files directly, so emitted output survives a runner that dies;
 `ask` and `status` mark an operation left `accepted` without a lock holder as
 `RunnerLost`. Expired Claude sign-ins report `AuthenticationFailure` and Codex
-model-capacity errors `ModelUnavailable`; neither sets a cooldown. A shared per-peer quota cooldown
+model-capacity errors `ModelUnavailable`, including a call that times out while
+waiting on a model at capacity; neither sets a cooldown. A call that times out
+right after a usage-limit notice is reported as that limit. A shared per-peer quota cooldown
 under `~/.a51/work-partners/availability/` covers all projects and task stores;
 `--retry` cannot bypass it. Cached results remain available. Unknown reset times
-use a labeled 15-minute fallback. Expiry does not start a new call, and running
+use a labeled 15-minute fallback; a later reset that Codex names is reported as
+`stated_reset`. Expiry does not start a new call, and running
 calls are not cancelled when another task discovers a limit.
 
 ## Privacy

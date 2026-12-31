@@ -1,12 +1,15 @@
 """Offline invariants for native desktop consultations; no real model calls."""
 import argparse
+import atexit
 import contextlib
 import errno
+import functools
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -34,6 +37,7 @@ RESPONSE = dict(reply="Read the project records.", question_for_lead="Which conc
 REAL_CODEX_CATALOG = p.codex_catalog
 REAL_OWNER_WORDS = p.owner_words
 REAL_MEMORY_FOLDER = p.memory_folder
+REAL_QUESTION_CHECK = p.codex_question_check
 FAKE_KEY = "sk" + "-" + "abcdefghijklmnopqrstuvwx"  # Built at runtime so the source holds no token-shaped text.
 ALL_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"]
 
@@ -49,6 +53,20 @@ CATALOG = dict(path="fixture/models_cache.json", fetched_at="2026-11-19T00:00:00
     catalog_entry("gpt-9.2-astra", 2), catalog_entry("gpt-9-luna", 3, efforts=ALL_EFFORTS[:-1])])
 
 
+@functools.cache
+def fixture_repository():
+    """One committed repository per test process; each test gets its own copy."""
+    temp = tempfile.TemporaryDirectory()
+    atexit.register(temp.cleanup)
+    project = Path(temp.name).resolve() / "repo"
+    project.mkdir()
+    (project / "source.txt").write_text("original\n", encoding="utf-8")
+    for args in (["init", "-q"], ["config", "user.name", "Fixture"], ["config", "user.email", "fixture@local"],
+                 ["add", "source.txt"], ["commit", "-qm", "fixture"]):
+        subprocess.run(["git", "-C", str(project), *args], check=True, capture_output=True)
+    return project
+
+
 class Partners(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -58,12 +76,7 @@ class Partners(unittest.TestCase):
         availability.start()
         self.addCleanup(availability.stop)
         self.project = self.root / "repo"
-        self.project.mkdir()
-        for args in (["init", "-q"], ["config", "user.name", "Fixture"], ["config", "user.email", "fixture@local"]):
-            subprocess.run(["git", "-C", str(self.project), *args], check=True, capture_output=True)
-        (self.project / "source.txt").write_text("original\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(self.project), "add", "source.txt"], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(self.project), "commit", "-qm", "fixture"], check=True, capture_output=True)
+        shutil.copytree(fixture_repository(), self.project)
         self.request = self.root / "question.txt"
         self.request.write_text("Review the local source; no changes.", encoding="utf-8")
         self.args = argparse.Namespace(project=str(self.project), state_root=str(self.root / "state"),
@@ -78,6 +91,20 @@ class Partners(unittest.TestCase):
         words = patch.object(p, "owner_words", return_value=([], "missing: test fixture"))
         self.owner_words_mock = words.start()
         self.addCleanup(words.stop)
+        chat = patch.object(p, "read_lead_chat", return_value=dict(error="missing: test fixture"))
+        self.lead_chat_mock = chat.start()
+        self.addCleanup(chat.stop)
+        # Never the real chat's owed-question record (tests may run inside a lead chat).
+        for name, value in (("lead_chat_path", (None, "missing: test fixture")),):
+            stub = patch.object(p, name, return_value=value)
+            stub.start()
+            self.addCleanup(stub.stop)
+        owed = patch.object(p, "owed_root", return_value=self.root / "owed")
+        owed.start()
+        self.addCleanup(owed.stop)
+        hook = patch.object(p, "codex_question_check", return_value=dict(status="pass", action=""))
+        self.hook_mock = hook.start()  # Never this machine's Codex settings.
+        self.addCleanup(hook.stop)
         memory = patch.object(p, "memory_folder", return_value=None)
         self.memory_mock = memory.start()
         self.addCleanup(memory.stop)
@@ -897,6 +924,196 @@ class Partners(unittest.TestCase):
         self.assertEqual(p.utc_stamp(p.reset_from_message("resets 3pm (America/Chicago)", later)),
                          "2026-10-18T20:00:00Z")
 
+    CODEX_LIMIT = ("You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more "
+                   "credits or try again at {}.")
+
+    def codex_limit(self, when):
+        message = self.CODEX_LIMIT.format(when)
+        return "\n".join(json.dumps(v) for v in [dict(type="thread.started", thread_id="limited"),
+            dict(type="turn.started"), dict(type="error", message=message),
+            dict(type="turn.failed", error=dict(message=message))])
+
+    def test_codex_stated_reset_is_reported_without_blocking_until_then(self):
+        # Codex's text of December 22, 2026: local time, no zone. It answered again before that date.
+        observed = p.datetime(2026, 12, 21, 23, 49, 45).timestamp()
+        stated = p.utc_stamp(p.datetime(2026, 12, 26, 15, 49).timestamp())
+        self.args.lead = "claude"
+        with patch.object(p.time, "time", return_value=observed):
+            with self.assertRaisesRegex(p.QuotaLimited, "resets at " + stated) as failure:
+                p.ask(self.args, run=lambda *_: self.codex_limit("Dec 26th, 2026 3:49 PM"))
+            self.assertEqual(failure.exception.details, dict(code="quota_exceeded", peer="codex",
+                retry_at=p.utc_stamp(observed + 900), reset_source="fallback_15_minutes", stated_reset=stated))
+            self.args.task = next((self.root / "state").iterdir()).name
+            self.args.retry = True
+            # The shared cooldown repeats the stated reset to every later caller.
+            with self.assertRaises(p.QuotaLimited) as blocked:
+                p.ask(self.args, run=lambda *_: self.fail("cooldown bypassed"))
+            self.assertEqual(blocked.exception.details["stated_reset"], stated)
+        op = json.loads((self.root / "state" / self.args.task / "task.json").read_text())["operations"][0]
+        self.assertEqual(op["quota"]["stated_reset"], stated)
+        with patch.object(p.time, "time", return_value=observed + 901):
+            self.assertFalse(p.ask(self.args, run=self.codex)["cached"])
+
+    def test_codex_stated_reset_forms(self):
+        observed = p.datetime(2026, 12, 21, 23, 49, 45).timestamp()
+        local = lambda *a: p.datetime(*a).timestamp()
+        for text, expected in (("try again at Dec 26th, 2026 3:49 PM.", local(2026, 12, 26, 15, 49)),
+                               ("try again at January 1st, 2027 12:05 AM.", local(2027, 1, 1, 0, 5)),
+                               ("try again at 11:55 PM.", local(2026, 12, 21, 23, 55)),
+                               ("try again at 3:49 AM.", local(2026, 12, 22, 3, 49)),
+                               ("try again at Dec 20th, 2026 3:49 PM.", None),
+                               ("try again at Feb 30th, 2027 3:49 PM.", None),
+                               ("try again at Foo 3rd, 2027 3:49 PM.", None),
+                               ("try again at 13:49 PM.", None), ("try again later.", None)):
+            self.assertEqual(p.codex_stated_reset(text, observed), expected, text)
+        # A reset within the fallback window is the real deadline.
+        with patch.object(p.time, "time", return_value=observed):
+            error = p.quota_error("codex", self.codex_limit("11:55 PM"))
+        self.assertEqual((error.details["retry_at"], error.details["reset_source"]),
+                         (p.utc_stamp(local(2026, 12, 21, 23, 55)), "native_reset_message"))
+
+    def test_calls_turned_away_do_not_use_the_task_limit(self):
+        self.args.lead, self.args.retry = "claude", True
+        clock = [1797300000]
+        def capacity(*_):
+            raise p.PeerFailure(1, json.dumps(dict(type="turn.failed", error=dict(message="Selected model is at capacity."))))
+        with patch.object(p.time, "time", side_effect=lambda: clock[0]):
+            result = p.ask(self.args, run=self.codex)
+            self.args.task = result["task_id"]
+            for index in range(1, 6):
+                self.request.write_text("Question " + str(index), encoding="utf-8")
+                with self.assertRaises(p.QuotaLimited):
+                    p.ask(self.args, run=lambda *_: self.codex_limit("Dec 30th, 2026 3:49 PM"))
+                clock[0] += 901
+                with self.assertRaises(p.ModelUnavailable):
+                    p.ask(self.args, run=capacity)
+                result = p.ask(self.args, run=self.codex)
+                self.assertEqual(result["calls_used"], index + 1)
+            record = json.loads(Path(result["receipt"]).read_text())
+            self.assertEqual((len(record["operations"]), result["operation"]), (16, 16))
+            self.request.write_text("Seventh", encoding="utf-8")
+            with self.assertRaisesRegex(p.Refused, "Six-call"):
+                p.ask(self.args, run=lambda *_: self.fail("cap bypassed"))
+
+    def test_only_the_event_that_ended_a_codex_call_classifies_it(self):
+        started, quota, capacity, other = (dict(type="thread.started", thread_id="t"),
+            dict(type="error", message=self.CODEX_LIMIT.format("11:55 PM")),
+            dict(type="error", message="Reconnecting... 1/5 (Selected model is at capacity.)"),
+            dict(type="turn.failed", error=dict(message="stream disconnected before completion")))
+        lines = lambda *events: "\n".join(json.dumps(event) for event in events)
+        done = self.codex().splitlines()
+        # Notices the turn recovered from do not discard its answer.
+        for notice in (quota, capacity):
+            self.assertEqual(p.parse("codex", "\n".join([done[0], json.dumps(notice), *done[1:]]))[0], RESPONSE)
+            self.assertIsNone(p.quota_error("codex", "\n".join([json.dumps(notice), *done])))
+            # Nor do they explain a later, different failure, which still counts toward the limit.
+            with self.assertRaises(p.Refused) as failure:
+                p.parse("codex", lines(started, notice, other))
+            self.assertIs(type(failure.exception), p.Refused)
+        # A bare failure, or none at all, is explained by the error directly before it.
+        for ending in ([dict(type="turn.failed")], []):
+            with self.assertRaises(p.QuotaLimited):
+                p.parse("codex", lines(started, capacity, quota, *ending))
+            with self.assertRaises(p.ModelUnavailable):
+                p.parse("codex", lines(started, quota, capacity, *ending))
+        # Work after a notice, even cut off, means Codex had moved on: neither free nor a shared cooldown, on a
+        # normal exit, a crash or a timeout.
+        working = json.dumps(dict(type="item.started", item=dict(type="command_execution")))
+        def outcome(output, how):
+            def run(_args, _prompt, _project, directory, timeout):
+                (directory / "stdout.jsonl").write_text(output, encoding="utf-8")
+                if how == "crash":
+                    raise p.PeerFailure(1, output)
+                if how == "timeout":
+                    raise subprocess.TimeoutExpired("codex", timeout)
+                return output
+            self.args.task = None
+            before = set((self.root / "state").glob("*"))
+            with self.assertRaises(Exception):
+                p.ask(self.args, run=run)
+            (task,) = set((self.root / "state").glob("*")) - before
+            record = json.loads((task / "task.json").read_text())
+            return record["operations"][0]["error_class"], p.calls_used(record)
+        self.args.lead = "claude"
+        cooldown = self.root / "availability/codex.json"
+        for how in ("exit", "crash", "timeout"):
+            for notice in (quota, capacity):
+                for later in (working, working[:20], json.dumps(dict(type="item.started")) + "\n" + json.dumps(dict(type="turn.failed"))):
+                    with self.subTest(how=how, notice=notice["message"][:20], later=later[:40]):
+                        error_class, used = outcome(lines(started, notice) + "\n" + later, how)
+                        self.assertNotIn(error_class, p.UNANSWERED_FAILURES)
+                        self.assertEqual(used, 1)
+                        self.assertFalse(cooldown.exists())
+            self.assertEqual(outcome(lines(started, capacity), how), ("ModelUnavailable", 0))
+            self.assertEqual(outcome(lines(started, quota), how), ("QuotaLimited", 0))
+            self.assertTrue(cooldown.exists())
+            cooldown.unlink()
+
+    def test_cooldown_files_work_with_runners_before_the_stated_reset(self):
+        path = self.root / "availability/codex.json"
+        path.parent.mkdir()
+        instant = 1797300000
+        old = dict(code="quota_exceeded", peer="codex", retry_at=p.utc_stamp(instant + 600),
+                   reset_source="fallback_15_minutes", recorded_at=p.utc_stamp(instant))
+        path.write_text(json.dumps(old))
+        with patch.object(p.time, "time", return_value=instant):
+            with self.assertRaises(p.QuotaLimited) as blocked:
+                p.shared_cooldown("codex")
+            self.assertEqual(blocked.exception.details, {k: old[k] for k in ("code", "peer", "retry_at", "reset_source")})
+            p.shared_cooldown("codex", p.quota_error("codex", self.codex_limit("Dec 30th, 2026 3:49 PM")))
+        # Older runners ignore the extra field and accept only these sources.
+        saved = json.loads(path.read_text())
+        self.assertIn("stated_reset", saved)
+        self.assertIn(saved["reset_source"], {"native_timestamp", "native_retry_after", "native_reset_message",
+                                              "fallback_15_minutes"})
+
+    def test_turned_away_calls_have_their_own_backstop(self):
+        self.args.lead, self.args.retry = "claude", True
+        def capacity(*_):
+            raise p.PeerFailure(1, json.dumps(dict(type="turn.failed", error=dict(message="Selected model is at capacity."))))
+        with patch.object(p, "MAX_UNANSWERED", 3):
+            for _ in range(3):
+                with self.assertRaises(p.ModelUnavailable):
+                    p.ask(self.args, run=capacity)
+                self.args.task = next((self.root / "state").iterdir()).name
+            with self.assertRaisesRegex(p.Refused, "turned away.*report.*new task"):
+                p.ask(self.args, run=lambda *_: self.fail("backstop bypassed"))
+            # An answer in between starts the count again.
+            self.args.task = None
+            for _ in range(2):
+                for _ in range(2):
+                    with self.assertRaises(p.ModelUnavailable):
+                        p.ask(self.args, run=capacity)
+                    self.args.task = self.args.task or max((self.root / "state").iterdir(),
+                                                           key=lambda d: d.stat().st_mtime_ns).name
+                p.ask(self.args, run=self.codex)
+                self.request.write_text("Another question", encoding="utf-8")
+
+    def test_timeout_waiting_on_a_model_at_capacity_says_so(self):
+        started = json.dumps(dict(type="turn.started"))
+        notice = json.dumps(dict(type="error", message="Reconnecting... 2/5 (Selected model is at capacity. "
+                                                       "Please try a different model.)"))
+        working = json.dumps(dict(type="item.started", item=dict(type="command_execution")))
+        cases = ((started + "\n" + notice + "\n", p.ModelUnavailable, "ModelUnavailable"),
+                 (notice + "\n" + working + "\n", p.PeerTimeout, "TimeoutExpired"),
+                 (notice + "\n" + working[:20], p.PeerTimeout, "TimeoutExpired"),
+                 ("", p.PeerTimeout, "TimeoutExpired"), (None, p.PeerTimeout, "TimeoutExpired"))
+        self.args.lead = "claude"
+        for output, expected, saved in cases:
+            self.args.task = None
+            seen = []
+            def run(_args, _prompt, _project, directory, timeout, output=output):
+                seen.append(directory)
+                if output is not None:
+                    (directory / "stdout.jsonl").write_text(output, encoding="utf-8")
+                raise subprocess.TimeoutExpired("codex", timeout)
+            with self.assertRaises(expected) as failure:
+                p.ask(self.args, run=run)
+            op = json.loads((seen[0].parent / "task.json").read_text())["operations"][0]
+            self.assertEqual((op["status"], op["error_class"], op.get("timed_out", False)),
+                             ("failed", saved, saved == "ModelUnavailable"))
+            self.assertIn("--retry", str(failure.exception))
+
     def test_quota_detection_is_error_only_and_preserves_safe_metadata(self):
         instant = 1792262157
         with patch.object(p.time, "time", return_value=instant):
@@ -980,6 +1197,32 @@ p.shared_cooldown('claude',p.QuotaLimited('claude',sys.argv[3],'native_timestamp
         partial = '\n'.join(self.codex().splitlines()[:-1])
         with self.assertRaisesRegex(p.Refused, "completed turn"):
             p.parse("codex", partial)
+
+    def test_reconnect_notices_do_not_discard_a_completed_codex_answer(self):
+        # The event sequence Codex CLI 0.166.0 emitted on December 20, 2026 when its Responses WebSocket was
+        # refused: four reconnect notices, a fallback warning, then a normal, complete turn.
+        notice = lambda n: dict(type="error", message=f"Reconnecting... {n}/5 (unexpected status 403 Forbidden: "
+                                "Unknown error, url: wss://chatgpt.com/backend-api/codex/responses)")
+        events = [dict(type="thread.started", thread_id="native-codex"), dict(type="turn.started"),
+                  *[notice(n) for n in range(2, 6)],
+                  dict(type="item.completed", item=dict(id="item_0", type="error", severity="warning",
+                       message="Falling back from WebSockets to HTTPS transport. unexpected status 403 Forbidden")),
+                  dict(type="item.completed", item=dict(type="agent_message", text="Reading the project.")),
+                  dict(type="item.completed", item=dict(type="agent_message", text=json.dumps(RESPONSE))),
+                  dict(type="turn.completed", usage={})]
+        stdout = "\n".join(json.dumps(event) for event in events)
+        self.assertEqual(p.parse("codex", stdout), (RESPONSE, "native-codex"))
+        self.args.lead = "claude"  # A Codex peer.
+        result = p.ask(self.args, run=lambda *_: stdout)
+        self.assertEqual(result["reply"], RESPONSE["reply"])
+        # Without a completed turn the notices still mean failure, and a capacity notice keeps its class.
+        unfinished = "\n".join(json.dumps(event) for event in events[:6])
+        with self.assertRaisesRegex(p.Refused, "inference failure"):
+            p.parse("codex", unfinished)
+        capacity = "\n".join(json.dumps(event) for event in [events[0], dict(type="error",
+                             message="Selected model is at capacity. Please try a different model.")])
+        with self.assertRaises(p.ModelUnavailable):
+            p.parse("codex", capacity)
 
     def test_timeout_terminates_the_owned_process(self):
         directory = self.root / 'process'
@@ -1091,6 +1334,15 @@ p.shared_cooldown('claude',p.QuotaLimited('claude',sys.argv[3],'native_timestamp
             if pidfile.exists() and pidfile.read_text():
                 with contextlib.suppress(OSError):
                     os.kill(int(pidfile.read_text()), signal.SIGTERM)
+            # Windows releases the killed child's logs a moment later; the fixture's cleanup needs them released.
+            deadline = time.monotonic() + 20
+            for log in directory.iterdir():
+                while time.monotonic() < deadline:
+                    try:
+                        log.unlink()
+                        break
+                    except PermissionError:
+                        time.sleep(.05)
 
     def test_lost_runner_is_reconciled_without_bypassing_retry(self):
         acceptance = self.root / "lost.json"
@@ -1497,6 +1749,57 @@ p.shared_cooldown('claude',p.QuotaLimited('claude',sys.argv[3],'native_timestamp
             installer.install(home)
         self.assertEqual(other.read_text(), "local work")
 
+    def test_installer_adds_one_stop_hook_and_keeps_other_settings(self):
+        home = self.root / "hook home"
+        claude_settings = home / ".claude/settings.json"
+        claude_settings.parent.mkdir(parents=True)
+        other = dict(type="command", command="other-tool", args=["stop"])
+        claude_settings.write_text(json.dumps(dict(model="opus", hooks=dict(
+            Stop=[dict(matcher="", hooks=[other])], PreToolUse=[dict(hooks=[other])]))), encoding="utf-8")
+        (home / ".codex").mkdir()
+        (home / ".codex/hooks.json").write_text("{not json", encoding="utf-8")
+        result = installer.install(home, python=Path("py.exe"))
+        self.assertEqual(result["stop_hook"]["claude"], "added")
+        self.assertIn("not valid hook settings", result["stop_hook"]["codex"])
+        self.assertEqual((home / ".codex/hooks.json").read_text(encoding="utf-8"), "{not json")
+        settings = json.loads(claude_settings.read_text(encoding="utf-8"))
+        self.assertEqual(settings["model"], "opus")
+        self.assertEqual(settings["hooks"]["PreToolUse"], [dict(hooks=[other])])
+        stop = settings["hooks"]["Stop"]
+        self.assertEqual(stop[0], dict(matcher="", hooks=[other]))
+        self.assertEqual(stop[1]["hooks"][0]["args"][-3:], ["stop-hook", "--client", "claude"])
+        self.assertEqual(len(list((home / ".a51/work-partners/rollback").glob("*/claude-settings.json"))), 1)
+        # Reinstalling keeps exactly one Work Partners entry; a fresh Codex file gets one too.
+        (home / ".codex/hooks.json").unlink()
+        again = installer.install(home, python=Path("py.exe"))
+        self.assertEqual(again["stop_hook"]["claude"], "unchanged")
+        self.assertTrue(again["stop_hook"]["codex"].startswith("added"))
+        codex = json.loads((home / ".codex/hooks.json").read_text(encoding="utf-8"))["hooks"]["Stop"]
+        self.assertEqual(len(codex), 1)
+        self.assertIn("stop-hook --client codex", codex[0]["hooks"][0]["command"])
+        self.assertEqual(installer.install(home, hooks=False).get("stop_hook"), None)
+        # A similarly named handler of another tool is kept; only this runtime's own handler is replaced.
+        runtime_backup = home / ".a51/work-partners/partner.py.backup"
+        lookalike = dict(type="command", command=f"python '{runtime_backup}' stop-hook --client codex")
+        hooks_file = home / ".codex/hooks.json"
+        settings = json.loads(hooks_file.read_text(encoding="utf-8"))
+        settings["hooks"]["Stop"].insert(0, dict(hooks=[lookalike]))
+        hooks_file.write_text(json.dumps(settings), encoding="utf-8")
+        self.assertEqual(installer.install(home, python=Path("py.exe"))["stop_hook"]["codex"], "unchanged")
+        stop = json.loads(hooks_file.read_text(encoding="utf-8"))["hooks"]["Stop"]
+        self.assertEqual([g["hooks"][0]["command"] for g in stop][0], lookalike["command"])
+        self.assertEqual(len(stop), 2)
+        # A settings file another program changes during installation is left alone.
+        plans = installer.plan_hooks(home / ".a51/work-partners", dict(codex=home / ".codex", claude=home / "fresh"),
+                                     Path("py.exe"))
+        (home / "fresh").mkdir()
+        (home / "fresh/settings.json").write_text("{}", encoding="utf-8")
+        report = installer.write_hooks(plans, home / "rollback")
+        self.assertIn("changed during installation", report["claude"])
+        self.assertEqual((home / "fresh/settings.json").read_text(encoding="utf-8"), "{}")
+        self.assertEqual(installer.short_path(Path("no such dir/py.exe")), '"no such dir\\py.exe"'
+                         if os.name == "nt" else '"no such dir/py.exe"')
+
     def test_live_fixture_is_isolated_committed_and_reproducible(self):
         first = manual.create_fixture(self.root)
         second = manual.create_fixture(self.root)
@@ -1526,6 +1829,162 @@ class PartnerMode(unittest.TestCase):
 
     def payload(self, prompt):
         return json.loads(prompt.split("\n", 1)[1])
+
+    def test_a_failed_comparison_still_owes_the_first_views_questions(self):
+        self.args.lead_position_file = str(self.position)
+        calls = []
+        def run(_argv, _prompt, *_rest):
+            calls.append(1)
+            if len(calls) == 2:
+                return json.dumps(dict(type="result", subtype="error_during_execution", is_error=True, result="boom"))
+            response = dict(RESPONSE, questions_for_owner=["Keep the style guide whole?"])
+            return json.dumps(dict(type="result", subtype="success", is_error=False, session_id="n",
+                                   structured_output={"consultation_json": json.dumps(response)}))
+        chat = p.chat_identity(self.root / "chats/lead.jsonl")
+        self.lead_chat_mock.return_value = dict(chat=chat, messages=[], by_session=False, shown=[])
+        with self.assertRaises(Exception):
+            p.ask(self.args, run=run)
+        self.assertEqual([q["question"] for q in p.owed(chat)["questions"]], ["Keep the style guide whole?"])
+        # The failure itself carries the finished first view, its questions and any Codex warning to the lead.
+        self.hook_mock.return_value = dict(status="warn", action="Put the questions yourself")
+        self.args.retry, calls[:] = True, [1]
+        self.args.task = next((self.root / "state").iterdir()).name
+        with self.assertRaises(p.Refused) as failure:
+            p.ask(self.args, run=run)
+        carried = failure.exception.first_view_result
+        self.assertEqual(carried["questions_for_owner"], ["Keep the style guide whole?"])
+        self.assertIn("Keep the style guide whole?", carried["owner_message"])
+        self.assertEqual(carried["first_view"]["reply"], RESPONSE["reply"])
+        self.assertEqual(carried["question_check_warning"], "Put the questions yourself")
+        self.assertIn(f"--task {self.args.task} --retry", carried["note"])
+        self.assertIn("fresh acceptance-file path", carried["note"])
+        # Ctrl+C during the comparison carries it too.
+        def interrupted(*rest):
+            if len(calls) == 1:
+                raise KeyboardInterrupt
+            return run(*rest)
+        calls[:] = [1]
+        with self.assertRaises(KeyboardInterrupt) as failure:
+            p.ask(self.args, run=interrupted)
+        self.assertEqual(failure.exception.first_view_result["questions_for_owner"], ["Keep the style guide whole?"])
+        self.assertEqual(p.status(argparse.Namespace(state_root=self.args.state_root, task=self.args.task))
+                         ["question_check_warning"], "Put the questions yourself")
+        # Recorded before the first view was saved as completed, so recovery through status is covered too.
+        record = json.loads(next((self.root / "state").glob("*/task.json")).read_text(encoding="utf-8"))
+        self.assertEqual(record["operations"][0]["owed_questions"], "recorded")
+
+    def test_questions_the_lead_did_not_put_to_the_owner_are_reported_to_both(self):
+        self.args.lead_position_file = str(self.position)
+        asked = ["Should the style guide stay whole, or may it be split?", "May production change tonight?"]
+        prompts = []
+        def run(_argv, prompt, *_rest):
+            prompts.append(prompt)
+            response = dict(RESPONSE, questions_for_owner=asked if len(prompts) == 1 else [])
+            return json.dumps(dict(type="result", subtype="success", is_error=False, session_id="n",
+                                   structured_output={"consultation_json": json.dumps(response)}))
+        chat = dict(chat=p.chat_identity(self.root / "chats/lead.jsonl"), messages=[], by_session=False, shown=[])
+        self.lead_chat_mock.return_value = chat
+        first = p.ask(self.args, run=run)
+        self.assertEqual(first["questions_for_owner"], asked)
+        self.assertEqual(first["questions_not_put_to_owner"], [])
+        record = json.loads(Path(first["receipt"]).read_text(encoding="utf-8"))
+        self.assertEqual({o["lead_chat"] for o in record["operations"]}, {chat["chat"]})
+        delivered = record["operations"][1]["finished"]
+        # The lead put the first question word for word (in Markdown) and answered the second itself; then the
+        # owner wrote.
+        later = "2099-01-01T00:00:00Z"
+        chat.update(shown=[(later, "**Should the style guide stay whole, or may it be split?** I recommend whole."),
+                           (later, "Production can change tonight; I decided that.")],
+                    messages=[dict(time="2099-01-01T00:01:00Z", text="ok")])
+        self.args.lead_position_file, self.args.task = None, first["task_id"]
+        self.request.write_text("Follow-up: review the plan.", encoding="utf-8")
+        follow = p.ask(self.args, run=run)
+        missed = [dict(question="May production change tonight?", operation=1)]
+        self.assertEqual(follow["questions_not_put_to_owner"], missed)
+        self.assertEqual(self.payload(prompts[2])["questions_not_put_to_owner"], missed)
+        self.assertIn("the owner has not answered them", prompts[2])
+        # Another chat, or no owner message since delivery, is not evidence of a missed relay.
+        self.assertEqual(p.unrelayed_questions(dict(chat, chat="chats/other.jsonl"), p.task_questions(record)), [])
+        self.assertEqual(p.unrelayed_questions(dict(chat, messages=[]), p.task_questions(record)), [])
+        self.assertTrue(all(q["delivered"] == delivered for q in p.task_questions(record)))
+        # Each delivered result recorded its questions as owed in the lead's chat, once per task.
+        self.assertTrue(first["owed_questions_recorded"])
+        owed = p.owed(chat["chat"])
+        self.assertEqual([q["question"] for q in owed["questions"]], asked)
+
+    def test_only_follow_ups_look_for_a_repeated_problem_and_remind_the_lead(self):
+        self.args.lead_position_file = str(self.position)
+        prompts = []
+        def run(_argv, prompt, *_rest):
+            prompts.append(prompt.split("\n", 1)[0])
+            return self.claude()
+        first = p.ask(self.args, run=run)
+        self.assertNotIn("lead_reminder", first)
+        self.args.lead_position_file, self.args.task = None, first["task_id"]
+        self.request.write_text("Are the three points fixed?", encoding="utf-8")
+        follow = p.ask(self.args, run=run)
+        self.assertEqual([p.FOLLOWUP in prompt for prompt in prompts], [False, False, True])
+        self.assertEqual(follow["lead_reminder"], p.FOLLOWUP_REMINDER)
+        self.assertTrue(p.ask(self.args, run=lambda *_: self.fail("cached follow-up called peer"))["lead_reminder"])
+        # A sealed peer keeps its original prompt and result.
+        self.args.sealed, self.args.task = True, None
+        sealed = p.ask(self.args, run=run)
+        self.args.task = sealed["task_id"]
+        self.request.write_text("And now?", encoding="utf-8")
+        self.assertNotIn("lead_reminder", p.ask(self.args, run=run))
+        self.assertNotIn(p.FOLLOWUP, prompts[-1])
+
+    def test_codex_leads_are_warned_when_the_question_check_is_not_trusted(self):
+        home = self.root / "codex-home"
+        home.mkdir()
+        hooks, config = home / "hooks.json", home / "config.toml"
+        # The installer's own handler, for a runner whose path has a space, as this computer's does.
+        runner, other = self.root / "run time/partner.py", self.root / "elsewhere/partner.py"
+        for path in (runner, other, runner.with_name("other-partner.py")):
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("")
+        (self.root / "claude-home").mkdir()
+        plans = installer.plan_hooks(runner.parent, dict(claude=self.root / "claude-home", codex=home), Path(sys.executable))
+        ours = plans["codex"][2]["hooks"]["Stop"][-1]["hooks"][0]
+        def ending_in(name, **more):
+            command = f"python -B '{name}' stop-hook --client codex"
+            return json.dumps(dict(hooks=dict(Stop=[dict(hooks=[dict(command=command, **more)])])))
+        installed = json.dumps(dict(hooks=dict(Stop=[dict(hooks=[dict(command="other.py stop")]), dict(hooks=[ours])])))
+        def trust(index, extra=""):
+            return f"[hooks.state.'{hooks}:stop:{index}:0']\ntrusted_hash = \"sha256:abc\"\n{extra}"
+        with patch.object(p, "codex_home", return_value=home):
+            for text, settings, state, words in (
+                    (None, "", "not_installed", "not installed"), ("{broken", "", "unknown", "could not be read"),
+                    ('{"hooks": []}', "", "unknown", "could not be read"),
+                    (installed.replace("--client codex", "--client claude"), trust(1), "not_installed", "not installed"),
+                    # Lookalikes: another runner's hook, trusted, is not this one.
+                    (ending_in(other), trust(0), "not_installed", "not installed"),
+                    (ending_in(runner.with_name("other-partner.py")), trust(0), "not_installed", "not installed"),
+                    (ending_in(runner), trust(0), "trust_entry", "trust entry"),
+                    (ending_in(runner, commandWindows=f"python '{other}' stop-hook --client codex"), trust(0),
+                     *(("not_installed", "not installed") if os.name == "nt" else ("trust_entry", "trust entry"))),
+                    (installed, None, "untrusted", "/hooks"), (installed, "", "untrusted", "/hooks"),
+                    (installed, trust(0), "untrusted", "/hooks"), (installed, "not toml [", "unknown", "could not be read"),
+                    (installed, trust(1, "enabled = false\n"), "disabled", "switched off"),
+                    (installed, "[features]\nhooks = false\n" + trust(1), "disabled", "switched off"),
+                    (installed, "[features]\ncodex_hooks = false\n" + trust(1), "disabled", "switched off"),
+                    (installed, trust(0) + trust(1), "trust_entry", "trust entry")):
+                for path, content in ((hooks, text), (config, settings)):
+                    path.unlink(missing_ok=True)
+                    if content is not None:
+                        path.write_text(content, encoding="utf-8")
+                check = REAL_QUESTION_CHECK(runner)
+                self.assertEqual((check["state"], check["status"]),
+                                 (state, "pass" if state == "trust_entry" else "warn"), (text, settings))
+                self.assertIn(words, check["action"])
+        # The warning reaches a Codex lead with every result, and never a Claude lead.
+        self.hook_mock.return_value = dict(status="warn", action="Put the questions yourself")
+        self.assertEqual(p.ask(self.args, run=self.claude)["question_check_warning"], "Put the questions yourself")
+        self.args.lead = "claude"
+        result = p.ask(self.args, run=self.codex)
+        self.assertNotIn("question_check_warning", result)
+        self.assertNotIn("question_check_warning", p.status(argparse.Namespace(
+            state_root=self.args.state_root, task=result["task_id"])))
 
     def test_first_view_withholds_lead_position_then_compares(self):
         self.args.lead_position_file = str(self.position)
@@ -1580,6 +2039,34 @@ class PartnerMode(unittest.TestCase):
         compare = p.status(argparse.Namespace(state_root=self.args.state_root, task=result["task_id"]))["operations"][1]
         self.assertEqual(compare["first_view_operation"], 1)
         self.assertEqual(compare["questions_for_owner_merged"], result["questions_for_owner"])
+
+    def test_comparison_preserves_qualified_support_and_the_original_proposal(self):
+        self.request.write_text("How could two apps reuse their existing work?", encoding="utf-8")
+        self.position.write_text("Extract a shared library now.", encoding="utf-8")
+        self.args.lead_position_file = str(self.position)
+        opening = "Use the existing client. Separate keys still read the same pool."
+        revision = "I support extraction only if another app needs the same code."
+        prompts = []
+
+        def run(_argv, prompt, *_rest):
+            prompts.append(prompt)
+            answer = opening if len(prompts) == 1 else revision
+            with patch.dict(RESPONSE, reply=answer, question_for_lead=""):
+                return self.claude()
+
+        with patch.object(p, "CACHE_VERSION", 13):
+            previous = p.ask(self.args, run=run)
+        self.args.task = previous["task_id"]
+        prompts.clear()
+        result = p.ask(self.args, run=run)
+        self.assertEqual(len(prompts), 2)
+        self.assertEqual(self.payload(prompts[0])["prior_exchanges"], [])
+        self.assertNotIn("Extract a shared library", prompts[0])
+        self.assertIn("Check assumptions", prompts[0])
+        self.assertIn("conditions on your support", prompts[1])
+        self.assertEqual(self.payload(prompts[1])["prior_exchanges"][-1]["result"]["reply"], opening)
+        self.assertEqual((result["first_view"]["reply"], result["reply"]), (opening, revision))
+        self.assertTrue(p.ask(self.args, run=lambda *_: self.fail("unneeded round"))["cached"])
 
     def test_a_question_raised_only_in_the_first_view_reaches_the_owner(self):
         self.args.lead_position_file = str(self.position)
@@ -2221,6 +2708,147 @@ class OwnerWords(unittest.TestCase):
         self.assertEqual([w["text"] for w in words], ["See the screenshot", "Never make the style guide search-only."])
         self.assertIn("found 2 of 2", note)
         self.assertNotIn("another agent session", note)
+
+    def test_codex_chat_started_by_another_agent_is_flagged(self):
+        # Codex writes no user message for the starting agent's brief, and its session_meta line names
+        # neither role.
+        entries = [dict(type="session_meta", payload=dict(id="thread-9999", thread_source="agent_created_thread")),
+                   dict(type="response_item", timestamp="t1", payload=dict(type="message", role="assistant", content=[
+                       dict(type="output_text", text="Starting on the brief.")]))]
+        log = self.write(self.root / "codex/rollout-2026-12-20T10-00-00-thread-9999.jsonl", entries)
+        words, note = REAL_OWNER_WORDS("codex", owner_log=str(log))
+        self.assertEqual(words, [])
+        self.assertIn("no messages typed by the owner", note)
+        self.assertIn("started by another agent session", note)
+
+    def test_lead_chat_records_what_the_owner_was_shown(self):
+        dialog = dict(type="tool_use", id="d1", name="AskUserQuestion", input=dict(questions=[
+            dict(question="Keep the copies?", options=[dict(label="Keep"), dict(label="Remove")])]))
+        box = dict(type="tool_use", id="w1", name="mcp__ccd_turn__wrap_up", input=dict(recap="r", ask="Merge now?"))
+        entries = [dict(type="assistant", timestamp="t1", message=dict(role="assistant", content=[
+                       dict(type="text", text="Here is the plan."), dialog, box])),
+                   dict(type="assistant", timestamp="t2", isSidechain=True, message=dict(role="assistant", content=[
+                       dict(type="text", text="A subagent's words.")]))]
+        log = self.write(self.root / "shown.jsonl", entries)
+        chat = p.read_lead_chat("claude", owner_log=str(log))
+        self.assertEqual(chat["shown"], [("t1", "Here is the plan."), ("t1", "Keep the copies?\nOptions: Keep | Remove"),
+                                         ("t1", "Merge now?")])
+        self.assertEqual(chat["chat"], str(log.resolve()))
+
+    def stop(self, log, final, client="claude"):
+        return p.stop_hook(client, dict(transcript_path=str(log), session_id="s", stop_hook_active=False,
+                                        last_assistant_message=final), runner="partner.py")
+
+    def test_stop_hook_holds_the_turn_once_then_warns_the_owner(self):
+        lead = lambda ts, text: dict(type="assistant", timestamp=ts, message=dict(role="assistant", content=[
+            dict(type="text", text=text)]))
+        log = self.write(self.root / "lead.jsonl", [lead("2026-12-21T09:00:00Z", "Before: Keep the copies?")])
+        chat = p.chat_identity(log)
+        with patch.object(p, "owed_root", return_value=self.root / "owed"), \
+                patch.object(p, "companion_questions", return_value=[]):
+            self.assertIsNone(self.stop(log, "Nothing owed."))  # No record: the stop proceeds untouched.
+            p.owe_questions(chat, "task-1", 2, ["Keep the copies?", "May production change tonight?"],
+                            delivered="2026-12-21T10:00:00Z")
+            p.owe_questions(chat, "task-1", 3, ["keep the  copies?"])  # The same question again is owed once.
+            # The first was put word for word (Markdown aside) after delivery; the earlier mention does not count.
+            self.write(log, [lead("2026-12-21T09:00:00Z", "Before: Keep the copies?"),
+                             lead("2026-12-21T10:01:00Z", "1. **Keep the copies?** I recommend keeping them.")])
+            held = self.stop(log, "Done; production can change tonight.")
+            self.assertEqual(held["decision"], "block")
+            self.assertIn(p.HOOK_MARKER, held["reason"])
+            self.assertNotIn("production", held["reason"])  # A fixed instruction, never the partner's text.
+            self.assertEqual([q["question"] for q in p.owed(chat)["questions"]], ["May production change tonight?"])
+            # Held once: at the next stop the owner sees what is still missing, and the stop proceeds.
+            warned = self.stop(log, "Done.")
+            self.assertNotIn("decision", warned)
+            self.assertIn("May production change tonight?", warned["systemMessage"])
+            self.assertIsNone(self.stop(log, "Done."))
+            # A question shown only in the final message (not yet in the log) counts as shown.
+            p.owe_questions(chat, "task-2", 1, ["Rename the folder?"])
+            self.assertIsNone(self.stop(log, "Question for you: Rename the folder?"))
+            self.assertEqual([q["question"] for q in p.owed(chat)["questions"]], ["May production change tonight?"])  # Warned, still listed.
+
+    def test_stop_hook_counts_codex_messages_and_never_reads_its_prompt_as_the_owner(self):
+        reason = p.HOOK_REASON.format(count=1, runner="partner.py", chat="c")
+        entries = [dict(type="session_meta", payload=dict(id="thread-7777", thread_source="user")),
+                   dict(type="response_item", timestamp="2026-12-21T10:02:00Z", payload=dict(
+                       type="message", role="user", content=[dict(type="input_text", text=reason)])),
+                   dict(type="response_item", timestamp="2026-12-21T10:03:00Z", payload=dict(
+                       type="message", role="assistant", content=[dict(type="output_text", text="Ship it today?")]))]
+        log = self.write(self.root / "codex/rollout-2026-12-21T10-00-00-thread-7777.jsonl", entries)
+        words, note = REAL_OWNER_WORDS("codex", owner_log=str(log))
+        self.assertEqual(words, [])
+        self.assertIn("no messages typed by the owner", note)
+        claude = self.write(self.root / "hooked.jsonl", [dict(type="user", timestamp="t", origin=dict(kind="human"),
+                                                               message=dict(role="user", content=reason))])
+        self.assertEqual(REAL_OWNER_WORDS("claude", owner_log=str(claude))[0], [])
+        with patch.object(p, "owed_root", return_value=self.root / "owed"), \
+                patch.object(p, "companion_questions", return_value=[]):
+            p.owe_questions(p.chat_identity(log), "task-3", 1, ["Ship it today?"], delivered="2026-12-21T10:00:00Z")
+            self.assertIsNone(self.stop(log, None, client="codex"))
+
+    def test_codex_extended_length_transcript_path_names_the_same_chat(self):
+        # Codex 0.166 on Windows passes transcript_path with an extended-length prefix; the runner records the
+        # plain path.
+        log = self.write(self.root / "codex/rollout-2026-12-21T10-00-00-thread-8888.jsonl", [])
+        plain = p.chat_identity(log)
+        self.assertEqual(p.chat_identity("\\\\?\\" + plain), plain)
+        self.assertEqual(p.chat_identity("\\\\?\\UNC\\server\\share\\x.jsonl"),
+                         p.chat_identity("\\\\server\\share\\x.jsonl"))
+        with patch.object(p, "owed_root", return_value=self.root / "owed"), \
+                patch.object(p, "companion_questions", return_value=[]):
+            p.owe_questions(plain, "t", 1, ["Keep it?"])
+            # Only the Windows filesystem can open the extended spelling.
+            transcript = "\\\\?\\" + plain if os.name == "nt" else plain
+            held = p.stop_hook("codex", dict(transcript_path=transcript, stop_hook_active=False,
+                                             last_assistant_message="done"))
+        self.assertEqual(held["decision"], "block")
+
+    def test_stop_hook_holds_at_most_once_per_turn(self):
+        log = self.write(self.root / "turn.jsonl", [])
+        chat = p.chat_identity(log)
+        event = lambda active: dict(transcript_path=str(log), stop_hook_active=active, last_assistant_message="Done.")
+        with patch.object(p, "owed_root", return_value=self.root / "owed"), \
+                patch.object(p, "companion_questions", return_value=[]):
+            p.owe_questions(chat, "t", 1, ["First?"])
+            self.assertEqual(p.stop_hook("claude", event(False))["decision"], "block")
+            # A question arriving during the correction, or after another hook's continuation, is not held again.
+            p.owe_questions(chat, "t", 2, ["Second?"])
+            warned = p.stop_hook("claude", event(True))
+            self.assertNotIn("decision", warned)
+            self.assertIn("1. First?\n2. Second?", warned["systemMessage"])
+            # Warned questions stay listed for the lead.
+            self.assertEqual([(q["question"], q["warned"]) for q in p.owed(chat)["questions"]],
+                             [("First?", True), ("Second?", True)])
+            self.assertIn("1. First?", p.owed(chat)["owner_message"])
+            self.assertIsNone(p.stop_hook("claude", event(False)))
+            # Once a warned question is put word for word, it is shown and no longer listed.
+            self.assertIsNone(p.stop_hook("claude", dict(event(False), last_assistant_message="Asking: First?")))
+            self.assertEqual([q["question"] for q in p.owed(chat)["questions"]], ["Second?"])
+
+    def test_owed_record_never_reowes_retired_questions(self):
+        log = self.write(self.root / "many.jsonl", [])
+        chat = p.chat_identity(log)
+        history = [dict(question=f"Q{i}?", task="c", operation=f"r{i}", delivered="2026-12-21T10:00:00Z")
+                   for i in range(5)]
+        final = "Asking: " + " ".join(q["question"] for q in history)
+        with patch.object(p, "owed_root", return_value=self.root / "owed"), patch.object(p, "MAX_OWED", 2), \
+                patch.object(p, "companion_questions", return_value=history):
+            self.assertIsNone(p.stop_hook("claude", dict(transcript_path=str(log), last_assistant_message=final)))
+            # The next stop prunes shown questions; the full receipt history read again owes nothing.
+            self.assertIsNone(p.stop_hook("claude", dict(transcript_path=str(log), last_assistant_message="Done.")))
+            data = json.loads(p.owed_path(chat).read_text(encoding="utf-8"))
+            self.assertEqual(len(data["questions"]), 2)
+            self.assertEqual(len(data["retired"]), 3)
+            self.assertIsNone(p.stop_hook("claude", dict(transcript_path=str(log), last_assistant_message="Done.")))
+
+    def test_stop_hook_command_never_fails_a_stop(self):
+        command = [sys.executable, "-B", str(ROOT / "skills/work-partners/scripts/partner.py"), "stop-hook",
+                   "--client", "codex"]
+        for stdin in ("not json", json.dumps(dict(transcript_path=str(self.root / "absent.jsonl")))):
+            env = dict(os.environ, **{p.GUARD: "1"})  # Inside a peer session too.
+            result = subprocess.run(command, input=stdin, env=env, capture_output=True, text=True)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
 
     def test_missing_or_unidentified_log_is_reported_not_guessed(self):
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": ""}):

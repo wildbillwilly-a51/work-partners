@@ -1,10 +1,29 @@
 # Work partners
 
 Let Codex and Claude Code discuss a project using their existing native CLIs.
-The app receiving your task leads and owns edits. The selected peer stays
+The app receiving your task leads. In a consultation the selected peer stays
 read-only and contributes ideas, evidence, questions and challenges. Work toward
 useful ideas, a conclusion, tradeoff or next test. The default is the other tool;
 an explicitly requested same-tool peer is also supported.
+
+For hands-on assignments or chats that cannot run commands, add the
+[optional local partner tools](delegation/README.md). The lead can give
+another agent the edits you request and bring the result back here.
+Ask in your own words, for example “Get another opinion on this plan” or
+“Have another Codex fix the typo in the guide.” Follow up with “Ask them
+why they chose that example” to continue with the same partner.
+
+## Portable download
+
+Download the versioned portable ZIP and `SHA256SUMS` from the
+[latest release](https://github.com/wildbillwilly-a51/work-partners/releases/latest).
+Compare the ZIP's SHA-256 with the checksum and the digest shown by GitHub
+before extracting. On Windows use `Get-FileHash -Algorithm SHA256 <zip-path>`.
+On Linux run `sha256sum -c SHA256SUMS` in the download directory.
+The checksum detects changed bytes. It relies on your trust in this repository.
+The ZIP contains the local tools, locked dependency list, tests and NOTICE.
+Follow [local setup](delegation/README.md) to install the dependencies.
+The desktop runner and optional extras are available in the full checkout.
 
 ChatGPT is an optional extra step, never part of the default installation; see
 [Optional: ChatGPT](#optional-chatgpt).
@@ -13,7 +32,7 @@ Source-available, free to install and use on your own computers. Redistribution,
 commercial distribution and publication of modified versions require written
 permission. This is not an open-source license. See [NOTICE](NOTICE).
 
-## Requirements
+## Desktop requirements
 
 - Python 3.12+ and Git on the local computer.
 - The selected peer's compatible native CLI, working sign-in, model access and
@@ -62,6 +81,12 @@ directories and one shared runner at `~/.a51/work-partners/partner.py`. It recor
 source ownership and hashes in `~/.a51/work-partners/installation.json`. The `.a51`
 folder and `A51_PARTNER_*` environment names are compatibility names with no
 private-service dependency. The installer changes no sign-ins or model settings.
+It adds one Stop hook to each app's hook settings (`~/.claude/settings.json`,
+`~/.codex/hooks.json`), keeping other hooks and backing up a changed file under
+`~/.a51/work-partners/rollback/`; trust it once with `/hooks` in Codex, or pass
+`--no-hooks` to skip it. The hook holds a lead's turn once when a partner's
+questions for the owner were not shown to the owner word for word, then warns the
+owner about any still missing.
 It refuses locally modified files, linked/overlapping destinations and installation
 inside the source checkout.
 
